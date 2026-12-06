@@ -214,6 +214,13 @@ BLOCK_REPLAY_TOLERANCE = 1e-3
 # healthy block differs by about 1e-4.
 BLOCK_AMP_MAX_REL_MSE = 1e-2
 
+# Which liger-kernel patches the block-training window installs (rope, rms_norm, swiglu; never the loss kernels). The final
+# values come from the WO-10 bench; the three are changed here and nowhere else.
+# source: spike REPORT.md Q2, log `out_llama_q2.json` (the installer `_apply_liger_kernel_to_instance`, restored bit for bit)
+LIGER_ROPE = True
+LIGER_RMS_NORM = True
+LIGER_SWIGLU = True
+
 # Share of the time budget block-AP may use: log `block-ap` took 1214 of 3532 seconds, 1319 of 3531 and 2119 of 5334
 # (public tournament logs)
 BLOCKAP_TIME_SHARE = 0.38
