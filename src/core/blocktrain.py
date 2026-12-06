@@ -148,21 +148,6 @@ def held_mse_to_target(student_block, targets: torch.Tensor, q_in: torch.Tensor,
     return total / count if count else float("nan")
 
 
-def make_adamw(params, lr: float) -> tuple[torch.optim.AdamW, str]:
-    """AdamW without weight decay; the fused kernel when the parameters are on CUDA and the lab switch `adamw_fused` is
-    not off, else (or when the fused one cannot be built) the plain one. Returns (optimizer, why it is not fused: "" when it is)."""
-    from src.core import ablate
-    params = list(params)
-    if ablate.off("adamw_fused"):
-        return torch.optim.AdamW(params, lr=lr, weight_decay=0.0), "ablation"
-    if not params or params[0].device.type != "cuda":
-        return torch.optim.AdamW(params, lr=lr, weight_decay=0.0), "not a CUDA device"
-    try:
-        return torch.optim.AdamW(params, lr=lr, weight_decay=0.0, fused=True), ""
-    except Exception as e:                                    # a torch build without the kernel: the plain optimizer
-        return torch.optim.AdamW(params, lr=lr, weight_decay=0.0), f"fused construction failed: {type(e).__name__}"
-
-
 def release_cached(device) -> None:
     """On a CUDA device: collect garbage and hand the allocator's cached blocks back; nothing elsewhere."""
     if torch.device(device).type == "cuda":

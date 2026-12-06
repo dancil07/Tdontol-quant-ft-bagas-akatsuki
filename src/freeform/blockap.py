@@ -19,7 +19,7 @@ from src.core.activations import activation_budget, activation_capacity
 from src.core.blocks import BlockCalls
 from src.core.model import block_modules, set_module
 from src.core.blocktrain import (advance, advance_student, advance_teacher, block_dtype, cast_floats,
-                                 first_hidden_in_chunks, free_bytes, held_mse, held_mse_to_target, make_adamw,
+                                 first_hidden_in_chunks, free_bytes, held_mse, held_mse_to_target,
                                  mixed_precision_usable, shuffled, student_forward)
 from src.freeform import measure, route, sic
 from src.freeform.alloc import Allocation
@@ -141,7 +141,7 @@ def train_block(student_block, teacher_block, quantised: dict[str, Quantised], f
     try:
         for p, _ in others:
             p.data = p.data.float()                                    # trained in float32, restored below
-        opt, _ = make_adamw(latents, lr)
+        opt = torch.optim.AdamW(latents, lr=lr, weight_decay=0.0)
         total = max(steps, 1)
         sched = torch.optim.lr_scheduler.LambdaLR(
             opt, lambda i: 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(i, total) / total)))
@@ -211,18 +211,6 @@ def _log_speed(dev: torch.device, log: Callable[[str], None], teacher_block=None
         once, why = once_decision(teacher_block, torch.bfloat16)      # first_hidden_in_chunks stores bf16
     log("qc.speed: teacher_once on: teacher output computed once per block, not once per step" if once else
         f"qc.speed: teacher_once off: {why}")
-    if ablate.off("adamw_fused"):
-        log("qc.speed: adamw_fused off: ablation")
-    elif dev.type != "cuda":
-        log("qc.speed: adamw_fused off: not a CUDA device")
-    else:
-        try:
-            probe = torch.nn.Parameter(torch.zeros(2, device=dev))
-            probe.grad = torch.zeros_like(probe)
-            torch.optim.AdamW([probe], lr=1e-3, weight_decay=0.0, fused=True).step()
-            log("qc.speed: adamw_fused on: fused kernel built and stepped on CUDA")
-        except Exception as e:
-            log(f"qc.speed: adamw_fused off: fused construction failed: {type(e).__name__}")
 
 
 def prepare_rounds(state: FreeformState, ms, prepared, seq_tokens: int | None = None,

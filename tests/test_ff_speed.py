@@ -1,4 +1,4 @@
-"""Faster block-AP of the freeform track: C1 the teacher once per block, C2 fused AdamW.
+"""Faster block-AP of the freeform track: C1 the teacher once per block.
 The device tests run on CPU and, when there is one, on CUDA; the A40 pod runs both."""
 import math
 
@@ -31,40 +31,6 @@ def switch(monkeypatch, value):
 def rel(a, b):
     a, b = a.float(), b.float()
     return float((a - b).pow(2).mean() / b.pow(2).mean().clamp_min(1e-30))
-
-
-# ---- C2: fused AdamW
-
-def test_adamw_is_not_fused_off_cuda_and_never_raises():
-    p = torch.nn.Parameter(torch.zeros(3))
-    opt, why = blocktrain.make_adamw([p], 1e-3)
-    assert not opt.defaults.get("fused") and why == "not a CUDA device"
-    assert opt.defaults["weight_decay"] == 0.0 and opt.defaults["lr"] == 1e-3
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_adamw_is_fused_on_cuda(monkeypatch):
-    p = torch.nn.Parameter(torch.zeros(3, device="cuda"))
-    opt, why = blocktrain.make_adamw([p], 1e-3)
-    assert opt.defaults["fused"] is True and why == ""
-    switch(monkeypatch, "adamw_fused")
-    opt, why = blocktrain.make_adamw([p], 1e-3)
-    assert not opt.defaults.get("fused") and why == "ablation"
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_a_failing_fused_construction_falls_back_to_the_plain_optimizer(monkeypatch):
-    real = torch.optim.AdamW
-
-    def maybe(params, *a, **kw):
-        if kw.get("fused"):
-            raise RuntimeError("no fused kernel")
-        return real(params, *a, **kw)
-
-    monkeypatch.setattr(torch.optim, "AdamW", maybe)
-    p = torch.nn.Parameter(torch.zeros(3, device="cuda"))
-    opt, why = blocktrain.make_adamw([p], 1e-3)
-    assert not opt.defaults.get("fused") and why == "fused construction failed: RuntimeError"
 
 
 # ---- C1: the teacher once per block
@@ -171,18 +137,6 @@ def test_train_block_old_and_new_both_lower_the_held_mse_and_are_deterministic(r
         assert (again.mse_before, again.mse_after) == (new.mse_before, new.mse_after)
 
 
-def test_fused_and_plain_adamw_both_lower_the_held_mse_and_are_deterministic(ready, data, block0, monkeypatch):
-    fused, fused2 = _train(block0, data, True), _train(block0, data, True)
-    switch(monkeypatch, "adamw_fused")
-    plain, plain2 = _train(block0, data, True), _train(block0, data, True)
-    print(f"INFO C2 trajectory noise, tiny random model: fused {fused.mse_after:.6e} plain {plain.mse_after:.6e} "
-          f"before {fused.mse_before:.6e} (cuda {torch.cuda.is_available()})")
-    assert fused.mse_before == plain.mse_before
-    for r in (fused, plain):
-        assert math.isfinite(r.mse_after) and r.mse_after < r.mse_before
-    assert fused.mse_after == fused2.mse_after and plain.mse_after == plain2.mse_after
-
-
 def test_a_round_with_the_teacher_once_never_raises_a_held_mse(ready, data, monkeypatch):
     task, ms, prepared, state, first, lines = ready
     c = free_c(state, ms)
@@ -263,11 +217,10 @@ def test_prepare_rounds_logs_one_speed_line_per_switch(ready, monkeypatch):
     out = []
     blockap.prepare_rounds(state, ms, prepared, seq_tokens=64, log=out.append)
     speed = [l for l in out if l.startswith("qc.speed: ")]
-    assert [l.split()[1] for l in speed] == ["teacher_once", "adamw_fused"]
+    assert [l.split()[1] for l in speed] == ["teacher_once"]
     assert all(" on: " in l or " off: " in l for l in speed)
-    assert (" on: " in speed[1]) == (state.device.type == "cuda")
-    switch(monkeypatch, "teacher_once,adamw_fused")
+    switch(monkeypatch, "teacher_once")
     out = []
     blockap.prepare_rounds(state, ms, prepared, seq_tokens=64, log=out.append)
     assert [l for l in out if l.startswith("qc.speed: ")] == [
-        "qc.speed: teacher_once off: ablation", "qc.speed: adamw_fused off: ablation"]
+        "qc.speed: teacher_once off: ablation"]
