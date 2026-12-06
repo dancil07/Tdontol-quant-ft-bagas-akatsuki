@@ -45,6 +45,13 @@ def steps_for(layers_seconds: float, n_layers: int, step_seconds: float) -> int:
     return min(constants.FF_BLOCKAP_MAX_STEPS, fit)
 
 
+def tail_slack(post_seconds: float) -> float:
+    """Seconds kept back after a round's layers for measuring and publishing: `post_seconds` (the caller passes the
+    larger of the post time just measured and the longest measurement plus the longest publication seen) times
+    FF_ROUND_POST_FACTOR, at least FF_ROUND_POST_FLOOR."""
+    return max(constants.FF_ROUND_POST_FLOOR, post_seconds * constants.FF_ROUND_POST_FACTOR)
+
+
 def next_layers_budget(remaining_seconds: float, last_layers_seconds: float, post_seconds: float) -> float | None:
     """Layer seconds of the next round: the last round's when it fits with the post-processing, a trimmed budget when
     that is at least FF_ROUND_MIN_TRIM of it, else None. `remaining_seconds` already excludes the exit reserve."""

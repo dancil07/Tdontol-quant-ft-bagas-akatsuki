@@ -247,6 +247,7 @@ def run_round(state: FreeformState, ms, data: RoundData, c: float, alloc: Alloca
     prefixes = _block_prefixes(state.student, s_blocks)
     fp_in, q_in = _first_inputs(state, ms, data)
     generator = torch.Generator().manual_seed(0)
+    probe_generator = torch.Generator().manual_seed(1)          # the time probe draws its own rows: `generator` stays as without a probe
     stopped = {"now": False}
 
     def stop() -> bool:
@@ -271,7 +272,7 @@ def run_round(state: FreeformState, ms, data: RoundData, c: float, alloc: Alloca
         if layer_seconds is not None:
             times: list[float] = []
             held: list[float] = []
-            train_block(*args, steps=constants.FF_BLOCKAP_TIME_PROBE_STEPS, lr=lr, generator=generator, step_times=times,
+            train_block(*args, steps=constants.FF_BLOCKAP_TIME_PROBE_STEPS, lr=lr, generator=probe_generator, step_times=times,
                         held_times=held, amp=data.amp)
             spent = time.monotonic() - block_began          # quantisation and the probe; the training and two held-out mse follow
             room = layer_seconds - spent - 2 * (held[0] if held else 0.0)

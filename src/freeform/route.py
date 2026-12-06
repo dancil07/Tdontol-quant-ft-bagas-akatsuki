@@ -705,8 +705,10 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
                        regime: str = "normal") -> list[Candidate]:
     """Block-AP rounds after the gptq stage, for as long as the clock allows: each round trains every block at a
     coarser c than the gptq winner, is measured and published like a gptq candidate. Returns the round candidates.
-    With the gptq stage's `measurer`, the time kept back after a round is at least STAGE_RESERVE_FACTOR x (the longest
-    measurement plus the longest publication seen: what a round needs after its layers), also for the first round."""
+    With the gptq stage's `measurer`, the time kept back after the first round is at least STAGE_RESERVE_FACTOR x (the
+    longest measurement plus the longest publication seen: what a round needs after its layers). After a later round
+    it is rounds.tail_slack of max(the post time of the round just done, the longest measurement plus the longest
+    publication seen in this run): a round that was not published measures only, and the next one is published."""
     import math
     import torch
     from src.core.loss import price_z
@@ -783,7 +785,8 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
         return skip(f"{budget:.0f}s for the layers is too little at {step_seconds * 1000:.1f} ms a step")
 
     points: list[tuple[float, float]] = []
-    ladder, layer_seconds = 0, None
+    ladder = 0
+    layer_seconds: float | None = budget / ms.n_layers      # round 1 is bounded per layer, steps stay the upper limit
     for n in range(1, constants.FF_ROUND_MAX + 1):
         log(f"qc.freeform: block-ap round {n} at c={c:.4g} for r {r_target:.4f} ({budget:.0f}s for the layers)")
         rnd = blockap.run_round(state, ms, data, c, alloc, steps, lr, log, layer_seconds=layer_seconds,
@@ -806,7 +809,10 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
             on_round(n)
         if n == constants.FF_ROUND_MAX:
             break
-        next_budget = rounds.next_layers_budget(clock.remaining(), layers_seconds, max(post_seconds, reserve()))
+        longest = measurer.longest
+        one_post = longest.get("measure", longest["evaluate"]) + longest["publish"]     # one measurement and one publication
+        next_budget = rounds.next_layers_budget(clock.remaining(), layers_seconds,
+                                                rounds.tail_slack(max(post_seconds, one_post)))
         if next_budget is None:
             log(f"qc.freeform: block-ap stopped after round {n}: {clock.remaining():.0f}s left, the last round's "
                 f"layers {layers_seconds:.0f}s and post {post_seconds:.0f}s")

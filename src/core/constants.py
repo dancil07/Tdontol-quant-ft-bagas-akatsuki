@@ -367,6 +367,13 @@ FF_BLOCKAP_MAX_STEPS = 1488
 # and one of 477 of 741 s not run.
 FF_ROUND_MIN_TRIM = 0.7
 
+# Time kept back after a block-AP round for what follows its layers (measure, publish): least 30 s and 1.5 x the larger of
+# the post time of the round just done and the longest measurement plus publication seen. Source: text-tourn
+# scripts/planner_clock.py:126-127 (RESERVE_FLOOR_SECS = 30.0, RESERVE_K = 1.5) and :202-203 (the write time is always
+# in the base); log 5 Dec 783a4147 (`the last round's layers 628s and post 74s`).
+FF_ROUND_POST_FLOOR = 30.0
+FF_ROUND_POST_FACTOR = 1.5
+
 # Most block-AP rounds: log of run A stops after `block-ap round 6` with 469 s left.
 FF_ROUND_MAX = 6
 
