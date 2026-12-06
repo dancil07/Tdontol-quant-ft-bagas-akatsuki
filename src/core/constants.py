@@ -334,6 +334,25 @@ FF_ROUND_MIN_STEP = 0.01
 FF_ROUND_LADDER_FIRST = 0.02
 FF_ROUND_LADDER_NEXT = 0.01
 
+# Bidik-Pulih (aim at the recovery of block-AP). Source of every constant below: log run 5 Dec 2026 783a4147 / c1f46a95.
+# Start share f of the pre-training error that a round removes: f was 0.33-0.50 in the logs, the blend starts at 0.30.
+# log run 5 Dec 2026 783a4147 / c1f46a95: f 0.33-0.50
+FF_AIM_F0 = 0.30
+# log run 5 Dec 2026 783a4147 / c1f46a95: weight of the start value in the blend, as 0.5 of a measured round
+FF_AIM_W0 = 0.5
+# log run 5 Dec 2026 783a4147 / c1f46a95: the largest f measured was 0.50, capped a little above
+FF_AIM_F_MAX = 0.6
+# log run 5 Dec 2026 783a4147 / c1f46a95: the step over the gptq winner's c is at least FF_ROUND_FIRST_FACTOR (1.075)
+FF_AIM_G_MIN = 1.075
+# log run 5 Dec 2026 783a4147 / c1f46a95: the proposals sat 1.15-1.25 over the winner's c; at most 1.35
+FF_AIM_G_MAX = 1.35
+# log run 5 Dec 2026 783a4147 / c1f46a95: points with an excess under 0.005 are noise for the fit of the exponent
+FF_AIM_FIT_MIN_E = 0.005
+# log run 5 Dec 2026 783a4147 / c1f46a95: fitted exponents 2.54 and 2.11, the allowed range is (1.2, 4.0)
+FF_AIM_P_RANGE = (1.2, 4.0)
+# log run 5 Dec 2026 783a4147 / c1f46a95: the evaluator's r was above the miner's by 0.0029 and 0.0044
+FF_AIM_EVAL_GAP = 0.0045
+
 # Ratio between the two candidates of a pair of parallel rounds: log `at alpha=5.811e-07, 6.165e-07` is 1.0609 in all
 # three rounds.
 FF_ROUND_PAIR_RATIO = 1.061
