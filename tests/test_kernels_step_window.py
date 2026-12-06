@@ -301,3 +301,99 @@ def test_a_residue_error_from_the_gate_is_not_swallowed(ready, data, block0, mon
     monkeypatch.setattr(kernels, "window_gap", residue)
     with pytest.raises(RuntimeError, match="still differs"):
         _train(block0, data, state, _window(state, lambda s: None))
+
+
+# ---- the round-time probe runs inside the liger window (RESCOPE-3): layer_seconds=57.0, steps=12
+
+def _timed_round(ready, data, state, log):
+    ms = ready[1]
+    return blockap.run_round(state, ms, data, free_c(state, ms), alloc.DEFAULT, steps=12, lr=1e-4, log=log, layer_seconds=57.0)
+
+
+def _levels(rnd):
+    return {n: c.levels.tobytes() for n, c in sorted(rnd.summary.coded.items())}
+
+
+def test_a_the_probe_and_the_training_call_both_get_the_window_and_the_shared_generator_is_untouched(ready, monkeypatch):
+    task, ms, prepared, state, first, lines = ready
+    d, _ = _prepared(ready, monkeypatch)                      # gate forced open
+    calls, real = [], blockap.train_block
+
+    def spy(*a, **k):
+        calls.append((k["steps"], k["step_window"], k["generator"], k["generator"].get_state().clone()))
+        return real(*a, **k)
+    monkeypatch.setattr(blockap, "train_block", spy)
+    rnd, out = None, []
+    rnd = _timed_round(ready, d, state, out.append)
+    assert rnd is not None and len(calls) == 2 * ms.n_layers                      # a probe and a training call per layer
+    for i in range(ms.n_layers):
+        probe, train = calls[2 * i], calls[2 * i + 1]
+        assert probe[0] == constants.FF_BLOCKAP_TIME_PROBE_STEPS
+        assert probe[1] is not None and train[1] is not None
+        assert probe[2] is not train[2]                                              # the probe draws from its own generator
+    first_train = calls[1]
+    assert torch.equal(first_train[3], torch.Generator().manual_seed(0).get_state())  # the probe did not move the shared one
+    assert f"qc.speed: liger used on {ms.n_layers} of {ms.n_layers} layers" in out
+
+
+def test_b_a_closed_gate_is_bit_for_bit_the_lab_switch_under_the_timed_round(ready, monkeypatch):
+    task, ms, prepared, state, first, lines = ready
+    d, _ = _prepared(ready, monkeypatch, gap=0.0)             # liger on, the gate shut for every block
+    closed, out = None, []
+    closed = _timed_round(ready, d, state, out.append)
+    assert f"qc.speed: liger used on 0 of {ms.n_layers} layers" in out
+    switch(monkeypatch, "liger")
+    kernels.reset()
+    d2 = blockap.prepare_rounds(state, ms, prepared, seq_tokens=64, log=lambda s: None)
+    assert not kernels.liger_on()
+    off, out2 = None, []
+    off = _timed_round(ready, d2, state, out2.append)
+    assert not any("qc.speed: liger" in l for l in out2)
+    assert [r.mse_after for r in closed.results] == [r.mse_after for r in off.results]
+    assert [r.steps for r in closed.results] == [r.steps for r in off.results]
+    assert _levels(closed) == _levels(off)
+
+
+def test_c_a_gate_that_raises_in_the_training_call_ends_liger_for_the_rest_of_the_round(ready, monkeypatch):
+    task, ms, prepared, state, first, lines = ready
+    d, _ = _prepared(ready, monkeypatch)
+    real_gap, real_window = kernels.window_gap, kernels.liger_window
+    seen, entered, at_raise = [], [], []
+
+    def flaky(*a, **k):
+        seen.append(1)
+        if len(seen) == 2:                                   # the probe's gate passed; the training call's gate raises
+            at_raise.append(len(entered))
+            raise RuntimeError("triton failed after the probe")
+        return real_gap(*a, **k)
+
+    def counting(models, on, log=lambda s: None):
+        entered.append(1)
+        return real_window(models, on, log)
+    monkeypatch.setattr(kernels, "window_gap", flaky)
+    monkeypatch.setattr(kernels, "liger_window", counting)
+    out = []
+    rnd = _timed_round(ready, d, state, out.append)
+    assert rnd is not None and len(rnd.results) == ms.n_layers
+    assert out.count("qc.speed: liger off: gate raised RuntimeError: triton failed after the probe") == 1
+    assert len(seen) == 2                                    # no later layer asked the gate
+    assert not kernels.liger_on() and not kernels.window_allowed()
+    assert all(not r.liger for r in rnd.results)
+    assert at_raise and at_raise[0] > 0 and len(entered) == at_raise[0]       # windows were opened before the raise, none after
+    clean_of_liger(state.student)
+    clean_of_liger(state.teacher)
+
+
+def test_c_a_residue_error_in_the_training_call_still_rises(ready, monkeypatch):
+    task, ms, prepared, state, first, lines = ready
+    d, _ = _prepared(ready, monkeypatch)
+    real_gap, seen = kernels.window_gap, []
+
+    def flaky(*a, **k):
+        seen.append(1)
+        if len(seen) == 2:
+            raise kernels.LigerResidueError("liger window: the model still differs from its snapshot after restore and scrub")
+        return real_gap(*a, **k)
+    monkeypatch.setattr(kernels, "window_gap", flaky)
+    with pytest.raises(kernels.LigerResidueError):
+        _timed_round(ready, d, state, lambda s: None)
