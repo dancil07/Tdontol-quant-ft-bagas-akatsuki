@@ -772,7 +772,7 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
         c = rounds.first_round_c(gptq_points, r_target)
     if ablate.off("lr_finder"):
         log("qc.freeform: block-ap lr probe skipped: ablation")
-    lr, step_seconds = blockap.find_lr(state, ms, data, c, alloc, torch.Generator().manual_seed(0))
+    lr, step_seconds = blockap.find_lr(state, ms, data, c, alloc, torch.Generator().manual_seed(0), log=log)
     log(f"qc.freeform: block-ap lr {lr:g}")
     if clock.remaining() <= 0:
         return skip("no time left after the learning-rate probe")
