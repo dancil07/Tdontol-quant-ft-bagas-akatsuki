@@ -68,7 +68,7 @@ def test_no_usable_rows(tok):
     assert data.pack_sequences([], 8).shape == (0, 8)
 
 def test_calibration_file(tmp_path):
-    body = {"task_id": "t1", "eval_set_fingerprint": "f", "reference_model": "org/m", "reference_loss": 1.5, "reference_sku": "A100",
+    body = {"task_id": "t1", "reference_model": "org/m", "reference_loss": 1.5, "reference_sku": "A100",
             "examples": [{"input_ids": [1, 5, 6], "labels": [-100, 5, 6], "reference_loss": 1.25},
                          {"input_ids": [1, 7], "labels": [-100, -100], "reference_loss": None}]}
     p = tmp_path / "c.json"; p.write_text(json.dumps(body))
