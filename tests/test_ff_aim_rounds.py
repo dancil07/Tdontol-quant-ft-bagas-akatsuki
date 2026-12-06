@@ -1,0 +1,65 @@
+import pytest
+from src.core import constants
+from src.freeform import recovery, rounds
+
+A = [(5.666e-06, 1.00086), (1.7e-05, 1.01630), (2.313e-05, 1.03565)]                       # run 783a4147
+B = [(9.486e-06, 1.00193), (2.846e-05, 1.01641), (4.306e-05, 1.03911), (4.046e-05, 1.03468)]   # run c1f46a95
+
+def landing(aim, c, f):
+    return 1 + (1 - f) * recovery.pre_error(c, aim.c_s, aim.e_s, aim.p)
+
+def test_aim_from():
+    aim = rounds.aim_from(A, 2.313e-05, 1.03565)
+    assert aim.p == pytest.approx(2.541541, rel=1e-4) and aim.c_s == 2.313e-05 and aim.e_s == pytest.approx(0.03565) and aim.measured == []
+    assert rounds.aim_from(A[:1], 2.313e-05, 1.03565) is None                            # no fit
+    assert rounds.aim_from(A, 2.313e-05, 1.003) is None                                  # the winner's excess is too small
+    assert rounds.aim_from(A, 2.313e-05, float("inf")) is None
+
+def test_aim_target():
+    assert rounds.aim_target(1.0376, 1.04) == pytest.approx(min(1.0376, 1.04 - 0.0045) - 1)
+    assert rounds.aim_target(1.038, 1.0395) == pytest.approx(0.0350, abs=1e-9)
+
+def test_sequence_of_run_783a4147():
+    aim = rounds.aim_from(A, 2.313e-05, 1.03565); e_t = 0.0355
+    c1, g1, f1 = rounds.aimed_c(aim, e_t)
+    assert (f1, g1, c1) == (pytest.approx(0.30), pytest.approx(1.148755, rel=1e-4), pytest.approx(2.657071e-05, rel=1e-4))
+    pts = [(c1, landing(aim, c1, 0.5))]
+    assert rounds.observe(aim, c1, pts[-1][1]) == pytest.approx(0.5)
+    c2, g2, f2 = rounds.next_aimed_c(aim, e_t, pts)
+    assert (f2, g2, c2) == (pytest.approx(0.433333, rel=1e-4), pytest.approx(1.248348, rel=1e-4), pytest.approx(2.887429e-05, rel=1e-4))
+    pts.append((c2, landing(aim, c2, 0.5))); rounds.observe(aim, c2, pts[-1][1])
+    c3, g3, f3 = rounds.next_aimed_c(aim, e_t, pts)
+    assert f3 == pytest.approx(0.46) and c3 == pytest.approx(2.942714e-05, rel=1e-4) and c3 / c2 - 1 == pytest.approx(0.019, abs=1e-3)
+    pts.append((c3, landing(aim, c3, 0.5))); rounds.observe(aim, c3, pts[-1][1])
+    assert rounds.aimed_c(aim, e_t)[0] == pytest.approx(2.967586e-05, rel=1e-4)
+    assert rounds.next_aimed_c(aim, e_t, pts) is None                                    # 0.85 % from round 3
+
+def test_sequence_of_run_c1f46a95():
+    aim = rounds.aim_from(B, 4.046e-05, 1.03468); e_t = 0.0355; f_true = 0.35
+    assert aim.p == pytest.approx(2.107388, rel=1e-4)
+    c, g, f = rounds.aimed_c(aim, e_t); assert c == pytest.approx(4.845584e-05, rel=1e-4)
+    pts = []
+    want = [4.845584e-05, 4.959078e-05]
+    for w in want:
+        assert c == pytest.approx(w, rel=1e-4)
+        pts.append((c, landing(aim, c, f_true))); rounds.observe(aim, c, pts[-1][1])
+        nxt = rounds.next_aimed_c(aim, e_t, pts)
+        if len(pts) < len(want): c = nxt[0]
+    assert rounds.aimed_c(aim, e_t)[0] == pytest.approx(4.982785e-05, rel=1e-4)
+    assert rounds.next_aimed_c(aim, e_t, pts) is None                                    # 0.48 % from round 2
+
+def test_a_round_that_lands_above_the_target_forces_a_lower_proposal():
+    aim = rounds.aim_from(A, 2.313e-05, 1.03565); e_t = 0.0355
+    c1 = rounds.aimed_c(aim, e_t)[0]
+    r = landing(aim, c1, 0.15)
+    assert rounds.observe(aim, c1, r) == pytest.approx(0.15)
+    assert r - 1 > e_t
+    nxt = rounds.next_aimed_c(aim, e_t, [(c1, r)])
+    assert nxt is None or nxt[0] < c1                                                     # never a higher c after a miss above
+    aim2 = rounds.aim_from(A, 2.313e-05, 1.03565)
+    # the same state with a proposal that would be higher than the round's c: the rounds are done
+    assert rounds.next_aimed_c(aim2, e_t, [(rounds.aimed_c(aim2, e_t)[0] * 0.9, 1 + 2 * e_t)]) is None
+
+def test_observe_clamps_the_recovery():
+    aim = rounds.aim_from(A, 2.313e-05, 1.03565)
+    assert rounds.observe(aim, 2.5e-05, 1.5) == 0.0 and aim.measured == [0.0]
