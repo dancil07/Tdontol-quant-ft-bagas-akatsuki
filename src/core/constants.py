@@ -334,23 +334,22 @@ FF_ROUND_MIN_STEP = 0.01
 FF_ROUND_LADDER_FIRST = 0.02
 FF_ROUND_LADDER_NEXT = 0.01
 
-# Bidik-Pulih (aim at the recovery of block-AP). Source of every constant below: log run 5 Dec 2026 783a4147 / c1f46a95.
-# Start share f of the pre-training error that a round removes: f was 0.33-0.50 in the logs, the blend starts at 0.30.
-# log run 5 Dec 2026 783a4147 / c1f46a95: f 0.33-0.50
+# Bidik-Pulih (aim at the recovery of block-AP). Sources are named per constant.
+# Start value of the recovery share f of a round; log run 5 Dec 2026 783a4147 / c1f46a95: the measured f was 0.33-0.50.
 FF_AIM_F0 = 0.30
-# log run 5 Dec 2026 783a4147 / c1f46a95: weight of the start value in the blend, as 0.5 of a measured round
+# Weight of that start value against one measured round: a design choice (no log fixes it).
 FF_AIM_W0 = 0.5
-# log run 5 Dec 2026 783a4147 / c1f46a95: the largest f measured was 0.50, capped a little above
+# Cap of f. By the code's definition (1 - e_post / e_pre) the f of round 1 of log run 5 Dec 2026 783a4147 is 0.534; 0.6 is a little above.
 FF_AIM_F_MAX = 0.6
-# log run 5 Dec 2026 783a4147 / c1f46a95: the step over the gptq winner's c is at least FF_ROUND_FIRST_FACTOR (1.075)
+# Smallest step over the gptq winner's c: the same as FF_ROUND_FIRST_FACTOR (source: log run 5 Dec 2026, see FF_ROUND_FIRST_FACTOR above).
 FF_AIM_G_MIN = 1.075
-# log run 5 Dec 2026 783a4147 / c1f46a95: the proposals sat 1.15-1.25 over the winner's c; at most 1.35
+# Largest step: a proposal of the PLAN simulation (PLAN 20261207 3.1). In log run 5 Dec 2026 the real rounds sat at g 1.070 and 1.087-1.299.
 FF_AIM_G_MAX = 1.35
-# log run 5 Dec 2026 783a4147 / c1f46a95: points with an excess under 0.005 are noise for the fit of the exponent
+# Points with an excess under 0.005 do not enter the fit of the exponent: a noise floor from log run 5 Dec 2026 783a4147 / c1f46a95.
 FF_AIM_FIT_MIN_E = 0.005
-# log run 5 Dec 2026 783a4147 / c1f46a95: fitted exponents 2.54 and 2.11, the allowed range is (1.2, 4.0)
+# Allowed range of the fitted exponent; log run 5 Dec 2026 783a4147 / c1f46a95 fitted 2.54 and 2.11.
 FF_AIM_P_RANGE = (1.2, 4.0)
-# log run 5 Dec 2026 783a4147 / c1f46a95: the evaluator's r was above the miner's by 0.0029 and 0.0044
+# Evaluator minus miner r: log run 5 Dec 2026 783a4147 / c1f46a95: +0.0029 and +0.0044.
 FF_AIM_EVAL_GAP = 0.0045
 
 # Ratio between the two candidates of a pair of parallel rounds: log `at alpha=5.811e-07, 6.165e-07` is 1.0609 in all

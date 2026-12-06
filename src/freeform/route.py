@@ -754,11 +754,16 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
     elif initial.ratio is None:
         log("qc.aim: off: the gptq winner has no measured ratio")
     else:
-        aim = rounds.aim_from(gptq_points, initial.c, initial.ratio.r)
+        aim, why = rounds.aim_or_reason(gptq_points, initial.c, initial.ratio.r)
         if aim is None:
-            log("qc.aim: off: no usable fit of the gptq points")
+            log(f"qc.aim: off: no usable fit: {why}")
     if aim is not None:
         e_target = rounds.aim_target(r_target, target.knee)
+        why = rounds.aim_off_reason(aim, e_target)
+        if why is not None:
+            log(f"qc.aim: off: {why}")
+            aim = None
+    if aim is not None:
         c, g, f_hat = rounds.aimed_c(aim, e_target)
         log(f"qc.aim: round 1 c={c:.4g} g={g:.4f} f_hat={f_hat:.4f} p={aim.p:.4f} e_target={e_target:.5f}")
     else:
@@ -823,10 +828,15 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
             layer_seconds = per_layer
         budget = next_budget
         r_target = rounds.round_target(target.knee, target.penalty_curvature, best_se(), price_z(regime))
+        if aim is not None:
+            e_target = rounds.aim_target(r_target, target.knee)
+            why = rounds.aim_off_reason(aim, e_target)
+            if why is not None:
+                log(f"qc.aim: off: {why}")
+                aim = None
         if aim is None:
             c, ladder = rounds.next_round_c(points, r_target, ladder)
             continue
-        e_target = rounds.aim_target(r_target, target.knee)
         nxt = rounds.next_aimed_c(aim, e_target, points)
         if nxt is None:
             log(f"qc.aim: rounds done after round {n}: the proposal c={rounds.aimed_c(aim, e_target)[0]:.4g} is "

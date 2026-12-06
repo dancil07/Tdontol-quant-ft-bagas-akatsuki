@@ -66,10 +66,24 @@ class Aim:
 
 
 def aim_from(gptq_points: list[tuple[float, float]], c_s: float, r_s: float) -> Aim | None:
-    p = recovery.fit_exponent(gptq_points)
-    if p is None or not math.isfinite(r_s) or r_s - 1.0 < constants.FF_AIM_FIT_MIN_E:
-        return None
-    return Aim(c_s, r_s - 1.0, p)
+    return aim_or_reason(gptq_points, c_s, r_s)[0]
+
+
+def aim_or_reason(gptq_points: list[tuple[float, float]], c_s: float, r_s: float) -> tuple[Aim | None, str]:
+    """(the Aim, "") or (None, why the aim is off): too few points, the c range, p outside its range, or r_s."""
+    p, why = recovery.fit_exponent_why(gptq_points)
+    if p is None:
+        return None, why
+    if not math.isfinite(r_s) or r_s - 1.0 < constants.FF_AIM_FIT_MIN_E:
+        return None, f"the gptq winner's excess r_s - 1 = {r_s - 1.0:.5f} is under {constants.FF_AIM_FIT_MIN_E:g}"
+    return Aim(c_s, r_s - 1.0, p), ""
+
+
+def aim_off_reason(aim: Aim, e_target: float) -> str | None:
+    """Why no step can be aimed at e_target (None when one can): the target excess is not above 0 or is not a real number."""
+    if not (math.isfinite(e_target) and e_target > 0):
+        return f"e_target={e_target:.5f} is not above 0 (margin over the knee)"
+    return None
 
 
 def aim_target(r_target: float, knee: float) -> float:

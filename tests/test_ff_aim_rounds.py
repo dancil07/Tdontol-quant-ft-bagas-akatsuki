@@ -63,3 +63,19 @@ def test_a_round_that_lands_above_the_target_forces_a_lower_proposal():
 def test_observe_clamps_the_recovery():
     aim = rounds.aim_from(A, 2.313e-05, 1.03565)
     assert rounds.observe(aim, 2.5e-05, 1.5) == 0.0 and aim.measured == [0.0]
+
+
+def test_the_reason_of_a_missing_aim_is_named():
+    assert "fewer than 2 points" in rounds.aim_or_reason(A[:1], 2.313e-05, 1.03565)[1]
+    assert "c range" in rounds.aim_or_reason([(2e-05, 1.02), (2.05e-05, 1.03)], 2.05e-05, 1.03)[1]
+    assert "outside [1.2, 4]" in rounds.aim_or_reason([(1e-05, 1.02), (4e-05, 1.022)], 4e-05, 1.022)[1]
+    assert "r_s - 1" in rounds.aim_or_reason(A, 2.313e-05, 1.003)[1]
+    aim, why = rounds.aim_or_reason(A, 2.313e-05, 1.03565)
+    assert aim is not None and why == ""
+
+def test_a_target_that_is_not_positive_gives_a_reason_not_an_exception():
+    aim = rounds.aim_from(A, 2.313e-05, 1.03565)
+    assert rounds.aim_off_reason(aim, -0.009) is not None and rounds.aim_off_reason(aim, 0.0) is not None
+    assert rounds.aim_off_reason(aim, float("nan")) is not None and rounds.aim_off_reason(aim, 0.0355) is None
+    with pytest.raises(ValueError):
+        recovery.aim_c(2.313e-05, 0.03565, -0.009, 0.3, 2.5, 1.075, 1.35)

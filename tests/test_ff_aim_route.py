@@ -16,13 +16,13 @@ F_TRUE, KNEE, CURV = 0.35, 1.04, 2500.0
 def fresh_reading():
     ablate.reset(); yield; ablate.reset()
 
-def run(ready, tmp_path, monkeypatch, points=POINTS, rounds_max=6):
+def run(ready, tmp_path, monkeypatch, points=POINTS, rounds_max=6, se=0.002):
     """The block-AP rounds with fakes for the heavy parts: a round lands where the model of the target says."""
     monkeypatch.setattr(constants, "FF_ROUND_MAX", rounds_max)
     task, ms, prepared, state, pub = staged(ready, tmp_path)
     task = dataclasses.replace(task, target=SimpleNamespace(knee=KNEE, penalty_curvature=CURV))
     state.trials = {state.best.alloc: [Trial(c, r, r, 1e9) for c, r in points]}
-    state.best = dataclasses.replace(state.best, c=points[-1][0], ratio=Ratio(points[-1][1], 0.002, 100))
+    state.best = dataclasses.replace(state.best, c=points[-1][0], ratio=Ratio(points[-1][1], se, 100))
     aim = rounds.aim_from([(c, r) for c, r in points], state.best.c, state.best.ratio.r)
     ran, lines = [], []
     monkeypatch.setattr(blockap, "prepare_rounds", lambda *a, **k: object())
@@ -33,7 +33,7 @@ def run(ready, tmp_path, monkeypatch, points=POINTS, rounds_max=6):
     p = recovery.fit_exponent(points)
     def measurer(summary, c, alloc, seconds, tag="blockap"):
         r = 1 + (1 - F_TRUE) * (state.best.ratio.r - 1) * (c / state.best.c) ** p if p else 1.03
-        return SimpleNamespace(ratio=Ratio(r, 0.002, 100), score=r, c=c, published=False)
+        return SimpleNamespace(ratio=Ratio(r, se, 100), score=r, c=c, published=False)
     measurer.longest = {"evaluate": 0.0, "publish": 0.0}
     route.run_blockap_rounds(task, ms, pub, Clock(10.0), prepared, state, lines.append, seq_tokens=64, measurer=measurer)
     return ran, lines, state, task
@@ -71,3 +71,15 @@ def test_ablation_and_a_missing_fit_give_the_head_sequence(ready, tmp_path, monk
         nxt, ladder = rounds.next_round_c(pts, r_target, ladder); seq.append(nxt)
     assert ablated == pytest.approx(seq[:len(ablated)]) and len(ablated) == 3
     assert len(nofit) == 3 and nofit[0] > 0
+
+
+def test_a_target_not_above_the_baseline_switches_the_aim_off_with_a_line(ready, tmp_path, monkeypatch):
+    """se 0.06 at knee 1.04: the margin eats the whole excess, e_target <= 0. No exception; the rounds go on on HEAD's path."""
+    ran, lines, state, task = run(ready, tmp_path, monkeypatch, rounds_max=3, se=0.06)
+    assert any(l.startswith("qc.aim: off: e_target=") and "not above 0" in l for l in lines)
+    assert not any(l.startswith("qc.aim: round") for l in lines)
+    assert len(ran) == 3 and all(c > 0 for c in ran)
+
+def test_the_fit_failure_line_names_its_reason(ready, tmp_path, monkeypatch):
+    ran, lines, state, task = run(ready, tmp_path, monkeypatch, points=[POINTS[-1]], rounds_max=2)
+    assert any(l.startswith("qc.aim: off: no usable fit: fewer than 2 points") for l in lines)
