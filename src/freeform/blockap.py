@@ -191,10 +191,27 @@ def train_block(student_block, teacher_block, quantised: dict[str, Quantised], f
     return final, FfBlockResult(mse_before, mse_after, done, time.monotonic() - start, kept)
 
 
-def _log_speed(dev: torch.device, log: Callable[[str], None]) -> None:
+def once_decision(teacher_block, fp_dtype: torch.dtype) -> tuple[bool, str]:
+    """Whether the teacher's output may be computed once per block (C1): the lab switch `teacher_once` is not off and the
+    teacher block's own dtype is the dtype `fp_in` stores, so that the stored targets are exactly what a step computed.
+    Returns (usable, why not: "ablation" or "teacher dtype <a> is not <b>")."""
+    if ablate.off("teacher_once"):
+        return False, "ablation"
+    t_dtype = block_dtype(teacher_block, fp_dtype)
+    if t_dtype != fp_dtype:
+        return False, f"teacher dtype {t_dtype} is not {fp_dtype}"
+    return True, ""
+
+
+def _log_speed(dev: torch.device, log: Callable[[str], None], teacher_block=None) -> None:
     """One line per speed switch, once per run: `qc.speed: <name> on|off: <why>`."""
-    for name, why_on in (("teacher_once", "teacher output computed once per block, not once per step"),
-                         ("grid_one_div", "one latent/grid division per weight build")):
+    if teacher_block is None:
+        once, why = (not ablate.off("teacher_once")), "ablation"
+    else:
+        once, why = once_decision(teacher_block, torch.bfloat16)      # first_hidden_in_chunks stores bf16
+    log("qc.speed: teacher_once on: teacher output computed once per block, not once per step" if once else
+        f"qc.speed: teacher_once off: {why}")
+    for name, why_on in (("grid_one_div", "one latent/grid division per weight build"),):
         if ablate.off(name):
             log(f"qc.speed: {name} off: ablation")
         else:
@@ -234,7 +251,7 @@ def prepare_rounds(state: FreeformState, ms, prepared, seq_tokens: int | None = 
         s_blocks = block_modules(state.student, ms)
         probe_in = first_hidden_in_chunks(state.student, s_blocks, ids[:1], 1)
         amp = mixed_precision_usable(copy.deepcopy(s_blocks[0]).float(), probe_in, calls.kwargs[0], log)
-    _log_speed(dev, log)
+    _log_speed(dev, log, block_modules(state.teacher, ms)[0])
     return RoundData(ids, train_rows, held_rows, calls, amp)
 
 
@@ -280,7 +297,9 @@ def run_round(state: FreeformState, ms, data: RoundData, c: float, alloc: Alloca
     prefixes = _block_prefixes(state.student, s_blocks)
     fp_in, q_in = _first_inputs(state, ms, data)
     generator = torch.Generator().manual_seed(0)
-    once = not ablate.off("teacher_once")
+    once, why_not = once_decision(t_blocks[0], fp_in.dtype)
+    if not once and why_not != "ablation":
+        log(f"qc.speed: teacher_once off: {why_not}")
     stopped = {"now": False}
 
     def stop() -> bool:
@@ -348,7 +367,7 @@ def run_round(state: FreeformState, ms, data: RoundData, c: float, alloc: Alloca
 
 
 def find_lr(state: FreeformState, ms, data: RoundData, c: float, alloc: Allocation,
-            generator: torch.Generator) -> tuple[float, float]:
+            generator: torch.Generator, log: Callable[[str], None] = lambda line: None) -> tuple[float, float]:
     """On the first block, train each rate of FF_BLOCKAP_LR_GRID for FF_BLOCKAP_LR_PROBE_STEPS steps from the same
     state; the rate with the smallest finite held mse wins (a tie goes to the smaller rate). Returns (rate, median
     seconds per step). The first block and the embedding are left as they were found."""
@@ -363,7 +382,9 @@ def find_lr(state: FreeformState, ms, data: RoundData, c: float, alloc: Allocati
         quantised = {_relative(prefix, n): q for n, q in quantise_block(state, ms, 0, c, alloc).items()}
         gen_state = generator.get_state()
         extra = {}
-        once = not ablate.off("teacher_once")
+        once, why_not = once_decision(t_block, fp_in.dtype)
+        if not once and why_not != "ablation":
+            log(f"qc.speed: teacher_once off: {why_not}")
         if once:                                      # the teacher's first block once for every rate of the grid
             advance_teacher(t_block, fp_in, data.calls.kwargs[0], 4 * constants.FF_BLOCKAP_ROWS_PER_STEP)
             extra = {"targets": fp_in}

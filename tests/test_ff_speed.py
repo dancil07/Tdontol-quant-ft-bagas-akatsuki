@@ -189,7 +189,7 @@ def test_held_mse_to_target_is_held_mse_on_the_stored_output(ready, data, block0
     blocktrain.advance_teacher(t_block, targets, kw, 4)
     new = blocktrain.held_mse_to_target(s_block, targets, q_in, data.held_rows, kw)
     print(f"C1 held mse of the untouched student: old {old:.6e} new {new:.6e}")
-    assert new == pytest.approx(old, rel=1e-2)
+    assert new == pytest.approx(old, rel=1e-3)
     assert str(blocktrain.held_mse_to_target(s_block, targets, q_in, data.held_rows[:0], kw)) == "nan"
 
 
@@ -240,6 +240,59 @@ def test_find_lr_picks_a_rate_and_leaves_the_first_block_alone(ready, data):
     lr, secs = blockap.find_lr(state, ms, data, c, alloc.DEFAULT, torch.Generator().manual_seed(0))
     assert lr in constants.FF_BLOCKAP_LR_GRID and secs >= 0.0
     assert all(torch.equal(p, before[n]) for n, p in block_modules(state.student, ms)[0].named_parameters())
+
+
+def _cast_teacher_blocks(state, ms, dtype):
+    saved = []
+    for b in block_modules(state.teacher, ms):
+        saved.append([(p, p.dtype) for p in b.parameters()])
+        b.to(dtype)
+    return saved
+
+
+def _restore_teacher_blocks(saved):
+    for plist in saved:
+        for p, d in plist:
+            p.data = p.data.to(d)
+
+
+def test_once_decision_follows_the_teacher_dtype_and_the_switch(monkeypatch):
+    f32, b16 = torch.nn.Linear(2, 2).float(), torch.nn.Linear(2, 2).to(torch.bfloat16)
+    assert blockap.once_decision(b16, torch.bfloat16) == (True, "")
+    assert blockap.once_decision(f32, torch.bfloat16) == (False, "teacher dtype torch.float32 is not torch.bfloat16")
+    switch(monkeypatch, "teacher_once")
+    assert blockap.once_decision(b16, torch.bfloat16) == (False, "ablation")
+
+
+def test_a_float32_teacher_takes_the_old_path_with_its_log_line_and_a_bf16_teacher_does_not(ready, data):
+    task, ms, prepared, state, first, lines = ready
+    c = free_c(state, ms)
+    saved = _cast_teacher_blocks(state, ms, torch.float32)
+    try:
+        out = []
+        calls = []
+        real = blocktrain.advance_teacher
+        blockap.advance_teacher = lambda *a, **k: calls.append(1) or real(*a, **k)
+        try:
+            rnd = blockap.run_round(state, ms, data, c, alloc.DEFAULT, steps=10, lr=1e-4, log=out.append)
+            lr_out = []
+            blockap.find_lr(state, ms, data, c, alloc.DEFAULT, torch.Generator().manual_seed(0), log=lr_out.append)
+        finally:
+            blockap.advance_teacher = real
+        want = "qc.speed: teacher_once off: teacher dtype torch.float32 is not torch.bfloat16"
+        print("INFO C1 guard line:", [l for l in out if "teacher_once" in l][:1])
+        assert out.count(want) == 1 and lr_out == [want] and not calls and rnd is not None
+    finally:
+        _restore_teacher_blocks(saved)
+    out = []
+    calls = []
+    real = blocktrain.advance_teacher
+    blockap.advance_teacher = lambda *a, **k: calls.append(1) or real(*a, **k)
+    try:
+        blockap.run_round(state, ms, data, c, alloc.DEFAULT, steps=10, lr=1e-4, log=out.append)
+    finally:
+        blockap.advance_teacher = real
+    assert not any("teacher_once off" in l for l in out) and len(calls) == ms.n_layers
 
 
 def test_prepare_rounds_logs_one_speed_line_per_switch(ready, monkeypatch):
