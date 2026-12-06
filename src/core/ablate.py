@@ -4,7 +4,7 @@ run can measure it on and off. Unset or empty: nothing is off."""
 import os
 
 NAMES = frozenset({"lr_finder", "average", "cycles", "blockap", "foreign_cap", "format_check", "aim_recovery",
-                   "teacher_once", "adamw_fused", "grid_one_div"})
+                   "teacher_once", "adamw_fused"})
 
 _cache: tuple[frozenset[str], tuple[str, ...]] | None = None
 

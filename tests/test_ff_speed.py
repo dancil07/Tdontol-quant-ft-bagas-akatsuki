@@ -1,4 +1,4 @@
-"""Faster block-AP of the freeform track: C1 the teacher once per block, C2 fused AdamW, C3 one division in GridLinear.
+"""Faster block-AP of the freeform track: C1 the teacher once per block, C2 fused AdamW.
 The device tests run on CPU and, when there is one, on CUDA; the A40 pod runs both."""
 import math
 
@@ -8,11 +8,8 @@ import torch
 from src.core import ablate, blocks as B, blocktrain, constants
 from src.core.model import block_modules
 from src.freeform import alloc, blockap, sic
-from src.freeform.gridlinear import GridLinear, _ste
 from tests.test_ff_collect import free_c, ready           # module fixture: task, ms, prepared, state, first, lines
-from tests.test_ff_gridlinear import quantised
 
-DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
 
 @pytest.fixture(autouse=True)
@@ -34,40 +31,6 @@ def switch(monkeypatch, value):
 def rel(a, b):
     a, b = a.float(), b.float()
     return float((a - b).pow(2).mean() / b.pow(2).mean().clamp_min(1e-30))
-
-
-# ---- C3: one division, identical bits
-
-def _old_weight(m: GridLinear) -> torch.Tensor:
-    level = _ste(m._rounded(), m.latent / m.grid)
-    w = m.grid * level
-    return _ste(sic.round_bf16(w), w)
-
-
-@pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("seed", [0, 1, 2])
-def test_the_one_division_weight_is_bit_identical_to_the_old_formula(device, seed):
-    _, _, q = quantised(seed=seed)
-    q = sic.Quantised(q.levels.to(device), q.row_scale.to(device), q.col_scale.to(device), q.residual.to(device))
-    m = GridLinear(q, None)
-    gen = torch.Generator().manual_seed(seed)
-    with torch.no_grad():
-        m.latent.mul_(1.0 + 0.3 * torch.randn(m.latent.shape, generator=gen).to(device))      # random latent and grid
-        m.latent.add_(0.01 * torch.randn(m.latent.shape, generator=gen).to(device))
-    new = m.weight()
-    assert torch.equal(new, _old_weight(m)) and new.dtype == torch.float32
-    probe = torch.randn(new.shape, generator=gen).to(device)
-    new_grad, = torch.autograd.grad((m.weight() * probe).sum(), m.latent)
-    old_grad, = torch.autograd.grad((_old_weight(m) * probe).sum(), m.latent)
-    assert torch.equal(new_grad, old_grad)
-
-
-def test_grid_one_div_off_is_the_old_expression(monkeypatch):
-    _, _, q = quantised()
-    m = GridLinear(q, None)
-    on = m.weight()
-    switch(monkeypatch, "grid_one_div")
-    assert torch.equal(m.weight(), on)
 
 
 # ---- C2: fused AdamW
@@ -300,12 +263,11 @@ def test_prepare_rounds_logs_one_speed_line_per_switch(ready, monkeypatch):
     out = []
     blockap.prepare_rounds(state, ms, prepared, seq_tokens=64, log=out.append)
     speed = [l for l in out if l.startswith("qc.speed: ")]
-    assert [l.split()[1] for l in speed] == ["teacher_once", "grid_one_div", "adamw_fused"]
+    assert [l.split()[1] for l in speed] == ["teacher_once", "adamw_fused"]
     assert all(" on: " in l or " off: " in l for l in speed)
-    assert (" on: " in speed[2]) == (state.device.type == "cuda")
-    switch(monkeypatch, "teacher_once,adamw_fused,grid_one_div")
+    assert (" on: " in speed[1]) == (state.device.type == "cuda")
+    switch(monkeypatch, "teacher_once,adamw_fused")
     out = []
     blockap.prepare_rounds(state, ms, prepared, seq_tokens=64, log=out.append)
     assert [l for l in out if l.startswith("qc.speed: ")] == [
-        "qc.speed: teacher_once off: ablation", "qc.speed: grid_one_div off: ablation",
-        "qc.speed: adamw_fused off: ablation"]
+        "qc.speed: teacher_once off: ablation", "qc.speed: adamw_fused off: ablation"]

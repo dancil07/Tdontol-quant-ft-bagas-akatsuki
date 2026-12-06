@@ -211,11 +211,6 @@ def _log_speed(dev: torch.device, log: Callable[[str], None], teacher_block=None
         once, why = once_decision(teacher_block, torch.bfloat16)      # first_hidden_in_chunks stores bf16
     log("qc.speed: teacher_once on: teacher output computed once per block, not once per step" if once else
         f"qc.speed: teacher_once off: {why}")
-    for name, why_on in (("grid_one_div", "one latent/grid division per weight build"),):
-        if ablate.off(name):
-            log(f"qc.speed: {name} off: ablation")
-        else:
-            log(f"qc.speed: {name} on: {why_on}")
     if ablate.off("adamw_fused"):
         log("qc.speed: adamw_fused off: ablation")
     elif dev.type != "cuda":
