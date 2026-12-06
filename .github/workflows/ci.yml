@@ -19,7 +19,7 @@ concurrency:
 
 env:
   GOD_URL: https://github.com/gradients-ai/G.O.D
-  GOD_COMMIT: c63079f6
+  GOD_COMMIT: 32f23a9c9493dab017558538486b2e0b5a5849ae
   IMAGE: quant-tourn-trainer:ci
   DECODER_RUN_IMAGE: quant-decoder-run:ci
   GOD_EXTRAS: organic,validator,chain,evaluation-remote

@@ -30,7 +30,7 @@ def make_task(tmp_path, dataset_type, rows_fn, model_dir=None):
     if model_dir is None:
         tok = TaskTokenizer(model); exs = list(tokenize_rows(rows_fn(120, offset=7), dataset_type, tok, tok.max_sequence_len()))
         losses = example_losses(load_model(model, "cpu"), exs, "cpu", 2048)
-        cal_file.write_text(json.dumps({"task_id": "t1", "eval_set_fingerprint": "f", "reference_model": "org/m",
+        cal_file.write_text(json.dumps({"task_id": "t1", "reference_model": "org/m",
             "reference_loss": float(losses.mean()), "reference_sku": "cpu",
             "examples": [{"input_ids": list(e.input_ids), "labels": list(e.labels), "reference_loss": float(l)} for e, l in zip(exs, losses)]}))
     else:

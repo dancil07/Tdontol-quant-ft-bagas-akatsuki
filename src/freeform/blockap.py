@@ -236,11 +236,6 @@ def _log_speed(dev: torch.device, log: Callable[[str], None], teacher_block=None
         once, why = once_decision(teacher_block, torch.bfloat16)      # first_hidden_in_chunks stores bf16
     log("qc.speed: teacher_once on: teacher output computed once per block, not once per step" if once else
         f"qc.speed: teacher_once off: {why}")
-    for name, why_on in (("grid_one_div", "one latent/grid division per weight build"),):
-        if ablate.off(name):
-            log(f"qc.speed: {name} off: ablation")
-        else:
-            log(f"qc.speed: {name} on: {why_on}")
     if ablate.off("adamw_fused"):
         log("qc.speed: adamw_fused off: ablation")
     elif dev.type != "cuda":
@@ -341,6 +336,7 @@ def run_round(state: FreeformState, ms, data: RoundData, c: float, alloc: Alloca
     prefixes = _block_prefixes(state.student, s_blocks)
     fp_in, q_in = _first_inputs(state, ms, data)
     generator = torch.Generator().manual_seed(0)
+    probe_generator = torch.Generator().manual_seed(1)          # the time probe draws its own rows: `generator` stays as without a probe
     once, why_not = once_decision(t_blocks[0], fp_in.dtype)
     if not once and why_not != "ablation":
         log(f"qc.speed: teacher_once off: {why_not}")
@@ -376,7 +372,7 @@ def run_round(state: FreeformState, ms, data: RoundData, c: float, alloc: Alloca
         if layer_seconds is not None:
             times: list[float] = []
             held: list[float] = []
-            train_block(*args, steps=constants.FF_BLOCKAP_TIME_PROBE_STEPS, lr=lr, generator=generator, step_times=times,
+            train_block(*args, steps=constants.FF_BLOCKAP_TIME_PROBE_STEPS, lr=lr, generator=probe_generator, step_times=times,
                         held_times=held, amp=data.amp, step_window=window, log=log, **extra)
             spent = time.monotonic() - block_began          # quantisation and the probe; the training and two held-out mse follow
             room = layer_seconds - spent - 2 * (held[0] if held else 0.0)
