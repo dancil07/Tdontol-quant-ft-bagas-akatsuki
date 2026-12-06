@@ -748,7 +748,21 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
         return min(pool, key=lambda c: c.score).ratio.se if pool else None
 
     r_target = rounds.round_target(target.knee, target.penalty_curvature, best_se(), price_z(regime))
-    c = rounds.first_round_c(gptq_points, r_target)
+    aim = None
+    if ablate.off("aim_recovery"):
+        log("qc.aim: off: ablation aim_recovery")
+    elif initial.ratio is None:
+        log("qc.aim: off: the gptq winner has no measured ratio")
+    else:
+        aim = rounds.aim_from(gptq_points, initial.c, initial.ratio.r)
+        if aim is None:
+            log("qc.aim: off: no usable fit of the gptq points")
+    if aim is not None:
+        e_target = rounds.aim_target(r_target, target.knee)
+        c, g, f_hat = rounds.aimed_c(aim, e_target)
+        log(f"qc.aim: round 1 c={c:.4g} g={g:.4f} f_hat={f_hat:.4f} p={aim.p:.4f} e_target={e_target:.5f}")
+    else:
+        c = rounds.first_round_c(gptq_points, r_target)
     if ablate.off("lr_finder"):
         log("qc.freeform: block-ap lr probe skipped: ablation")
     lr, step_seconds = blockap.find_lr(state, ms, data, c, alloc, torch.Generator().manual_seed(0))
@@ -780,6 +794,9 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
         post_seconds = time.time() - post_began
         out.append(cand)
         points.append((c, cand.ratio.r))
+        if aim is not None:
+            f_round = rounds.observe(aim, c, cand.ratio.r)
+            log(f"qc.aim: round {n} landed r={cand.ratio.r:.5f} recovery={f_round:.4f}")
         if on_round is not None:
             on_round(n)
         if n == constants.FF_ROUND_MAX:
@@ -806,7 +823,18 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
             layer_seconds = per_layer
         budget = next_budget
         r_target = rounds.round_target(target.knee, target.penalty_curvature, best_se(), price_z(regime))
-        c, ladder = rounds.next_round_c(points, r_target, ladder)
+        if aim is None:
+            c, ladder = rounds.next_round_c(points, r_target, ladder)
+            continue
+        e_target = rounds.aim_target(r_target, target.knee)
+        nxt = rounds.next_aimed_c(aim, e_target, points)
+        if nxt is None:
+            log(f"qc.aim: rounds done after round {n}: the proposal c={rounds.aimed_c(aim, e_target)[0]:.4g} is "
+                f"within {constants.FF_ROUND_MIN_STEP:.0%} of a c already run or not below the last round's c "
+                f"(r {points[-1][1]:.5f}, e_target {e_target:.5f})")
+            break
+        c, g, f_hat = nxt
+        log(f"qc.aim: round {n + 1} c={c:.4g} g={g:.4f} f_hat={f_hat:.4f} p={aim.p:.4f} e_target={e_target:.5f}")
 
     best = state.best
     if out and best is not None:
