@@ -1,7 +1,6 @@
-"""Kernel switches of block-wise training that need an optional package: C5 liger-kernel (a window in which the block
-modules run liger's rope, rms norm and swiglu) and C6 bitsandbytes (8-bit AdamW). Both are lab switches (`liger`,
-`adamw8bit`), both are off with a reason when the package is missing, the device is not CUDA, or a probe fails; none
-branches on a model name. The window never leaves anything behind: the model is restored from a snapshot taken before the
+"""Kernel switch of block-wise training that needs an optional package: C5 liger-kernel (a window in which the block
+modules run liger's rope, rms norm and swiglu). A lab switch (`liger`), off with a reason when the package is missing,
+the device is not CUDA, or a probe fails; no branch on a model name. The window never leaves anything behind: the model is restored from a snapshot taken before the
 installer ran, then every module is checked for liger's leftovers and cleaned (a module added inside the window, such as a
 deep copy of a patched layer, is not in the snapshot)."""
 import contextlib
@@ -14,7 +13,7 @@ from typing import Callable, Sequence
 import torch
 
 from src.core import ablate, constants
-from src.core.blocktrain import student_forward
+from src.core.blocktrain import block_dtype, forward, student_forward
 
 # Instance attributes liger's installer adds to the modules it patches (for a module that has no unpatched twin to compare with).
 LIGER_ATTRS = frozenset({"forward", "extra_repr", "_get_name", "offset", "casting_mode", "in_place", "row_mode"})
@@ -209,6 +208,11 @@ def probe_liger(model, items: Sequence[tuple[torch.nn.Module, torch.Tensor, dict
             torch.cuda.synchronize()
 
 
+def liger_on() -> bool:
+    """The run's verdict as taken by `liger_usable`; False before it was taken."""
+    return _verdict is not None and _verdict[0]
+
+
 def liger_usable(model, items: Sequence[tuple[torch.nn.Module, torch.Tensor, dict]], amp: bool,
                  log: Callable[[str], None]) -> bool:
     """The run's decision on liger, taken once (the first call probes and logs `qc.speed: liger on|off: <why>`, later
@@ -231,39 +235,22 @@ def liger_usable(model, items: Sequence[tuple[torch.nn.Module, torch.Tensor, dic
     return _verdict[0]
 
 
-# ------------------------------------------------------------------ C6: 8-bit AdamW
+# ------------------------------------------------------------------ the gap gate (RESCOPE-1 5.1b)
 
-def adamw8bit(params, lr: float) -> tuple[torch.optim.Optimizer | None, str]:
-    """bitsandbytes AdamW8bit without weight decay on CUDA parameters; (None, why not) when the lab switch is off, the
-    parameters are not on CUDA, the package is missing or the construction fails. Parameters under 4096 elements keep
-    32-bit state inside bitsandbytes itself."""
-    params = list(params)
-    if ablate.off("adamw8bit"):
-        return None, "ablation"
-    if not params or params[0].device.type != "cuda":
-        return None, "not a CUDA device"
-    try:
-        import bitsandbytes as bnb
-        return bnb.optim.AdamW8bit(params, lr=lr, weight_decay=0.0), ""
-    except Exception as e:
-        return None, f"{type(e).__name__}: {str(e)[:100]}"
-
-
-def log_adamw8bit(dev: torch.device, log: Callable[[str], None]) -> bool:
-    """`qc.speed: adamw8bit on|off: <why>`, once per run: builds the optimizer on a one-parameter probe and steps it."""
-    if dev.type == "cuda" and not ablate.off("adamw8bit"):
-        probe = torch.nn.Parameter(torch.zeros(8192, device=dev))
-        probe.grad = torch.zeros_like(probe)
-        opt, why = adamw8bit([probe], 1e-3)
-        if opt is not None:
-            try:
-                opt.step()
-            except Exception as e:
-                opt, why = None, f"step raised {type(e).__name__}: {str(e)[:100]}"
-        if opt is not None:
-            log("qc.speed: adamw8bit on: bitsandbytes AdamW8bit built and stepped on CUDA")
-            return True
-        log(f"qc.speed: adamw8bit off: {why}")
-        return False
-    log(f"qc.speed: adamw8bit off: {'ablation' if ablate.off('adamw8bit') else 'not a CUDA device'}")
-    return False
+def window_gap(student_block, q_in: torch.Tensor, rows: torch.Tensor, kwargs: dict, step_window: Callable) -> float:
+    """Mean squared difference of the block's output on `rows` inside the step window vs outside it (the original
+    forward), float32 differences summed in float64: the same quantity as D in the liger scan, to be compared with the
+    held mse of the same block. Nothing is caught: a failing window (liger residue is a RuntimeError) is the caller's."""
+    dtype = block_dtype(student_block, q_in.dtype)
+    rows_call = 4 * constants.FF_BLOCKAP_ROWS_PER_STEP
+    with torch.no_grad():
+        plain = [forward(student_block, q_in[rows[s:s + rows_call]], kwargs, dtype).float()
+                 for s in range(0, len(rows), rows_call)]
+        total, count = 0.0, 0
+        with step_window():
+            for s, ref in zip(range(0, len(rows), rows_call), plain):
+                out = forward(student_block, q_in[rows[s:s + rows_call]], kwargs, dtype).float()
+                diff = (out - ref).pow(2)
+                total += float(diff.sum(dtype=torch.float64))
+                count += diff.numel()
+    return total / count if count else float("nan")

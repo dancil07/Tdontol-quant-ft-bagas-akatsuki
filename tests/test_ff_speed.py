@@ -300,12 +300,12 @@ def test_prepare_rounds_logs_one_speed_line_per_switch(ready, monkeypatch):
     out = []
     blockap.prepare_rounds(state, ms, prepared, seq_tokens=64, log=out.append)
     speed = [l for l in out if l.startswith("qc.speed: ")]
-    assert [l.split()[1] for l in speed] == ["teacher_once", "grid_one_div", "adamw_fused"]
+    assert [l.split()[1] for l in speed] == ["teacher_once", "grid_one_div", "adamw_fused", "liger"]
     assert all(" on: " in l or " off: " in l for l in speed)
     assert (" on: " in speed[2]) == (state.device.type == "cuda")
-    switch(monkeypatch, "teacher_once,adamw_fused,grid_one_div")
+    switch(monkeypatch, "teacher_once,adamw_fused,grid_one_div,liger")
     out = []
     blockap.prepare_rounds(state, ms, prepared, seq_tokens=64, log=out.append)
     assert [l for l in out if l.startswith("qc.speed: ")] == [
         "qc.speed: teacher_once off: ablation", "qc.speed: grid_one_div off: ablation",
-        "qc.speed: adamw_fused off: ablation"]
+        "qc.speed: adamw_fused off: ablation", "qc.speed: liger off: ablation"]
