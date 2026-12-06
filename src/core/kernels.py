@@ -15,6 +15,10 @@ import torch
 from src.core import ablate, constants
 from src.core.blocktrain import block_dtype, forward, student_forward
 
+class LigerResidueError(RuntimeError):
+    """The model still differs from its snapshot after restore and scrub. Never swallowed: the caller must stop."""
+
+
 # Instance attributes liger's installer adds to the modules it patches (for a module that has no unpatched twin to compare with).
 LIGER_ATTRS = frozenset({"forward", "extra_repr", "_get_name", "offset", "casting_mode", "in_place", "row_mode"})
 _SKIP = ("__dict__", "__weakref__")
@@ -110,7 +114,7 @@ def scrub(model, snap: dict) -> int:
                 del sub.__dict__[k]
             n += 1
     if changed(model, snap):                              # module globals or class attributes still differ
-        raise RuntimeError("liger window: the model still differs from its snapshot after restore and scrub")
+        raise LigerResidueError("liger window: the model still differs from its snapshot after restore and scrub")
     return n
 
 
@@ -183,22 +187,10 @@ def probe_liger(model, items: Sequence[tuple[torch.nn.Module, torch.Tensor, dict
     BLOCK_AMP_MAX_REL_MSE. A missing C compiler (triton) is an exception in the first liger forward, so it ends here."""
     began = time.monotonic()
     snap = snapshot(model)
+    devices = sorted({h.device.index or 0 for _, h, _ in items if h.device.type == "cuda"})
     try:
-        base = [_train_step(b, h, kw, amp) for b, h, kw in items]
-        install(model)
-        if not changed(model, snap):
-            return False, f"liger has no kernels for model type {getattr(model.config, 'model_type', '?')}"
-        worst = 0.0
-        for (b, h, kw), (out0, _) in zip(items, base):
-            out1, grads = _train_step(b, h, kw, amp)
-            if any(g is None for g in grads):
-                return False, "a parameter got no gradient under liger"
-            if not (torch.isfinite(out1).all() and all(bool(torch.isfinite(g).all()) for g in grads)):
-                return False, "non-finite output or gradient under liger"
-            worst = max(worst, _rel(out1, out0))
-        if worst >= constants.BLOCK_AMP_MAX_REL_MSE:
-            return False, f"output differs from the plain forward: relative mse {worst:.2e}"
-        return True, f"forward and backward finite on {len(items)} blocks, relative mse {worst:.2e}, probe {time.monotonic() - began:.1f}s"
+        with torch.random.fork_rng(devices=devices):         # the probe draws nothing, and leaves the global generators as found
+            return _probe_body(model, items, amp, snap, began)
     except Exception as e:                                 # no compiler, no triton, a kernel that does not fit: off, not an error
         return False, f"probe raised {type(e).__name__}: {str(e)[:120]}"
     finally:
@@ -208,9 +200,59 @@ def probe_liger(model, items: Sequence[tuple[torch.nn.Module, torch.Tensor, dict
             torch.cuda.synchronize()
 
 
+def _shapes(hidden: torch.Tensor):
+    """The batch shapes the run feeds a block: the probe's own, and FF_BLOCKAP_ROWS_PER_STEP rows (a training step and the
+    gate's forward). The row length is fixed for a run, so it is the probe's."""
+    yield hidden
+    n = constants.FF_BLOCKAP_ROWS_PER_STEP
+    if hidden.shape[0] != n:
+        reps = -(-n // hidden.shape[0])
+        yield hidden.repeat(reps, *([1] * (hidden.dim() - 1)))[:n]
+
+
+def _probe_body(model, items, amp: bool, snap: dict, began: float) -> tuple[bool, str]:
+    base = [_train_step(b, h, kw, amp) for b, h, kw in items]
+    install(model)
+    if not changed(model, snap):
+        return False, f"liger has no kernels for model type {getattr(model.config, 'model_type', '?')}"
+    worst = 0.0
+    for (b, h, kw), (out0, _) in zip(items, base):
+        out1, grads = _train_step(b, h, kw, amp)
+        if any(g is None for g in grads):
+            return False, "a parameter got no gradient under liger"
+        if not (torch.isfinite(out1).all() and all(bool(torch.isfinite(g).all()) for g in grads)):
+            return False, "non-finite output or gradient under liger"
+        worst = max(worst, _rel(out1, out0))
+        for hh in _shapes(h):                                # the regimes used after the probe: the gate's bf16 forward without grad, and a training step at the step's batch
+            with torch.no_grad():
+                out_g = forward(b, hh, kw, block_dtype(b, hh.dtype))
+            if not bool(torch.isfinite(out_g).all()):
+                return False, "non-finite output of the bf16 forward under liger"
+            if hh is not h:
+                out_t, grads_t = _train_step(b, hh, kw, amp)
+                if any(g is None for g in grads_t) or not (torch.isfinite(out_t).all() and
+                                                           all(bool(torch.isfinite(g).all()) for g in grads_t)):
+                    return False, "non-finite output or gradient under liger at the step's batch"
+    if worst >= constants.BLOCK_AMP_MAX_REL_MSE:
+        return False, f"output differs from the plain forward: relative mse {worst:.2e}"
+    return True, f"forward and backward finite on {len(items)} blocks, relative mse {worst:.2e}, probe {time.monotonic() - began:.1f}s"
+
+
 def liger_on() -> bool:
     """The run's verdict as taken by `liger_usable`; False before it was taken."""
     return _verdict is not None and _verdict[0]
+
+
+def window_allowed() -> bool:
+    """False once the run's verdict is off (the probe said so, or the gate raised): no window is opened then. True before
+    any verdict was taken, so a caller that passes its own window factory is not blocked."""
+    return _verdict is None or _verdict[0]
+
+
+def disable(reason: str) -> None:
+    """The run's verdict becomes off for the rest of the run, with `reason`."""
+    global _verdict
+    _verdict = (False, reason)
 
 
 def liger_usable(model, items: Sequence[tuple[torch.nn.Module, torch.Tensor, dict]], amp: bool,
@@ -240,7 +282,8 @@ def liger_usable(model, items: Sequence[tuple[torch.nn.Module, torch.Tensor, dic
 def window_gap(student_block, q_in: torch.Tensor, rows: torch.Tensor, kwargs: dict, step_window: Callable) -> float:
     """Mean squared difference of the block's output on `rows` inside the step window vs outside it (the original
     forward), float32 differences summed in float64: the same quantity as D in the liger scan, to be compared with the
-    held mse of the same block. Nothing is caught: a failing window (liger residue is a RuntimeError) is the caller's."""
+    held mse of the same block. Nothing is caught: a failing window is the caller's (`train_block` closes the gate and
+    turns liger off for the run on any exception but LigerResidueError)."""
     dtype = block_dtype(student_block, q_in.dtype)
     rows_call = 4 * constants.FF_BLOCKAP_ROWS_PER_STEP
     with torch.no_grad():

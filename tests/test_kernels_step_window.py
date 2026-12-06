@@ -188,3 +188,116 @@ def test_the_lab_switch_gives_the_speed_branch_bit_for_bit(ready, monkeypatch):
     monkeypatch.setattr(kernels, "liger_on", lambda: False)             # verdict off by another road: same path
     b, _ = _round(ready, d, state)
     assert ablate_off == [r.mse_after for r in b.results]
+
+
+# ---- the silent paths the verifier found (V1, V3a, V3b)
+
+def _prepared(ready, monkeypatch, gap=1.0):
+    """prepare_rounds with liger on (the verdict is taken here) and the gate forced to open."""
+    task, ms, prepared, state, first, lines = ready
+    out = []
+    d = blockap.prepare_rounds(state, ms, prepared, seq_tokens=64, log=out.append)
+    assert kernels.liger_on(), out
+    monkeypatch.setattr(constants, "LIGER_MAX_GAP", gap)
+    return d, out
+
+
+def test_v1_without_precomputed_targets_the_teacher_never_runs_inside_the_window(ready, monkeypatch):
+    task, ms, prepared, state, first, lines = ready
+    d, _ = _prepared(ready, monkeypatch)
+    switch(monkeypatch, "teacher_once")                      # targets is None in train_block
+    t_blocks = blockap.block_modules(state.teacher, ms)
+    inside, entered, teacher_calls = {"now": False}, [], []
+    real_window, real_run = kernels.liger_window, blockap.B.run_block
+
+    @contextlib.contextmanager
+    def tracked(models, on, log=lambda s: None):
+        entered.append(1)
+        with real_window(models, on, log):
+            inside["now"] = True
+            try:
+                yield True
+            finally:
+                inside["now"] = False
+
+    def run(block, *a, **k):
+        if any(block is t for t in t_blocks):
+            teacher_calls.append(inside["now"])
+        return real_run(block, *a, **k)
+    monkeypatch.setattr(kernels, "liger_window", tracked)
+    monkeypatch.setattr(blockap.B, "run_block", run)
+    rnd, out = _round(ready, d, state)
+    assert teacher_calls and not any(teacher_calls)          # the teacher ran (per step), never inside a window
+    assert not entered                                        # and no window was opened at all: neither for the gate nor the steps
+    assert sum(l == f"qc.speed: liger layer {i} off: teacher targets not precomputed" for i in range(1, ms.n_layers + 1)
+               for l in out) == ms.n_layers
+    assert f"qc.speed: liger used on 0 of {ms.n_layers} layers" in out
+    assert all(not r.liger for r in rnd.results)
+    clean_of_liger(state.student)
+
+
+def test_v3a_a_probe_whose_bf16_forward_raises_is_off_with_a_probe_raised_line(monkeypatch):
+    model, ids = tiny("llama"), ids_of()
+    items = items_of(model, ids)
+    before = kernels_logits(model, ids)
+
+    def broken(*a, **k):
+        raise RuntimeError("bf16 kernel failed to compile")
+    monkeypatch.setattr(kernels, "forward", broken)          # the probe's no-grad bf16 forward (the gate's regime)
+    lines = []
+    assert kernels.liger_usable(model, items, True, lines.append) is False
+    assert lines == ["qc.speed: liger off: probe raised RuntimeError: bf16 kernel failed to compile"]
+    assert torch.equal(kernels_logits(model, ids), before)
+    clean_of_liger(model)
+
+
+def kernels_logits(model, ids):
+    with torch.no_grad():
+        return model(ids).logits.clone()
+
+
+def test_the_probe_leaves_the_global_generators_alone():
+    model, ids = tiny("llama"), ids_of()
+    items = items_of(model, ids)
+    torch.manual_seed(123)
+    cpu, gpu = torch.get_rng_state(), torch.cuda.get_rng_state()
+    ok, why = kernels.probe_liger(model, items, amp=True)
+    assert ok, why
+    assert torch.equal(torch.get_rng_state(), cpu) and torch.equal(torch.cuda.get_rng_state(), gpu)
+
+
+def test_v3b_a_gate_that_raises_shuts_liger_for_the_rest_of_the_run(ready, monkeypatch):
+    task, ms, prepared, state, first, lines = ready
+    d, _ = _prepared(ready, monkeypatch)
+    entered, real_gap, real_window = [], kernels.window_gap, kernels.liger_window
+    calls = []
+
+    def once_broken(*a, **k):
+        calls.append(1)
+        raise RuntimeError("triton compile failed")
+    monkeypatch.setattr(kernels, "window_gap", once_broken)
+
+    def counting(models, on, log=lambda s: None):
+        entered.append(1)
+        return real_window(models, on, log)
+    monkeypatch.setattr(kernels, "liger_window", counting)
+    rnd, out = _round(ready, d, state)
+    assert rnd is not None and len(rnd.results) == ms.n_layers          # the round finished
+    assert out.count("qc.speed: liger off: gate raised RuntimeError: triton compile failed") == 1
+    assert len(calls) == 1 and not entered                              # the gate was asked once, no window ever opened
+    assert not kernels.liger_on() and not kernels.window_allowed()
+    assert all(not r.liger for r in rnd.results)
+    assert all(math.isfinite(r.mse_after) and r.mse_after <= r.mse_before for r in rnd.results)
+    assert f"qc.speed: liger used on 0 of {ms.n_layers} layers" in out
+    clean_of_liger(state.student)
+    clean_of_liger(state.teacher)
+
+
+def test_a_residue_error_from_the_gate_is_not_swallowed(ready, data, block0, monkeypatch):
+    state = ready[3]
+
+    def residue(*a, **k):
+        raise kernels.LigerResidueError("liger window: the model still differs from its snapshot after restore and scrub")
+    monkeypatch.setattr(kernels, "window_gap", residue)
+    with pytest.raises(RuntimeError, match="still differs"):
+        _train(block0, data, state, _window(state, lambda s: None))

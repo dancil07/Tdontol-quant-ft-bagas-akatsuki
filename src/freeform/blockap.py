@@ -38,6 +38,7 @@ class FfBlockResult:
     kept: bool
     liger: bool = False                 # the step window was used for this block's steps
     liger_gap: float = float("nan")     # window_gap / mse_before when the gate ran, else nan
+    liger_why: str = ""                 # why the window was not offered for this block, when the gate did not decide it
 
 
 @dataclass
@@ -117,7 +118,8 @@ def train_block(student_block, teacher_block, quantised: dict[str, Quantised], f
                 step_times: list[float] | None = None,
                 held_times: list[float] | None = None, amp: bool = False,
                 targets: torch.Tensor | None = None,
-                step_window: Callable[[], contextlib.AbstractContextManager] | None = None
+                step_window: Callable[[], contextlib.AbstractContextManager] | None = None,
+                log: Callable[[str], None] = lambda line: None
                 ) -> tuple[dict[str, Quantised], FfBlockResult]:
     """Train the latent weights of one block. `quantised` is keyed by the linear's path inside the block (for example
     `self_attn.q_proj`) and carries the rounding residual. The block comes back with plain nn.Linear modules holding
@@ -136,11 +138,23 @@ def train_block(student_block, teacher_block, quantised: dict[str, Quantised], f
     if held_times is not None:
         held_times.append(time.monotonic() - held_began)
 
-    gap_ratio, use_window = float("nan"), False
-    if step_window is not None and mse_before > 0 and math.isfinite(mse_before):
-        gap = kernels.window_gap(student_block, q_in, held_rows[:constants.FF_BLOCKAP_ROWS_PER_STEP], kwargs, step_window)
-        gap_ratio = gap / mse_before
-        use_window = math.isfinite(gap_ratio) and gap_ratio <= constants.LIGER_MAX_GAP
+    gap_ratio, use_window, liger_why = float("nan"), False, ""
+    if step_window is not None and kernels.window_allowed():
+        if targets is None:                 # the teacher's targets would be computed inside the window, through liger's rope
+            liger_why = "teacher targets not precomputed"
+        elif mse_before > 0 and math.isfinite(mse_before):
+            try:
+                gap = kernels.window_gap(student_block, q_in, held_rows[:constants.FF_BLOCKAP_ROWS_PER_STEP], kwargs,
+                                         step_window)
+            except kernels.LigerResidueError:
+                raise
+            except Exception as e:          # a kernel that fails to build or run here: the gate shuts, liger is off for the run
+                why = f"gate raised {type(e).__name__}: {str(e)[:120]}"
+                kernels.disable(why)
+                log(f"qc.speed: liger off: {why}")
+            else:
+                gap_ratio = gap / mse_before
+                use_window = math.isfinite(gap_ratio) and gap_ratio <= constants.LIGER_MAX_GAP
     grids = {n: GridLinear(quantised[n], linears[n].bias) for n in names}
     latents = [grids[n].latent for n in names]
     latent_ids = {id(p) for p in latents}
@@ -199,7 +213,7 @@ def train_block(student_block, teacher_block, quantised: dict[str, Quantised], f
         final = {n: _plain(quantised[n]) for n in names}
         _install(linears, final)
         mse_after = mse_before
-    return final, FfBlockResult(mse_before, mse_after, done, time.monotonic() - start, kept, use_window, gap_ratio)
+    return final, FfBlockResult(mse_before, mse_after, done, time.monotonic() - start, kept, use_window, gap_ratio, liger_why)
 
 
 def once_decision(teacher_block, fp_dtype: torch.dtype) -> tuple[bool, str]:
@@ -363,12 +377,12 @@ def run_round(state: FreeformState, ms, data: RoundData, c: float, alloc: Alloca
             times: list[float] = []
             held: list[float] = []
             train_block(*args, steps=constants.FF_BLOCKAP_TIME_PROBE_STEPS, lr=lr, generator=generator, step_times=times,
-                        held_times=held, amp=data.amp, step_window=window, **extra)
+                        held_times=held, amp=data.amp, step_window=window, log=log, **extra)
             spent = time.monotonic() - block_began          # quantisation and the probe; the training and two held-out mse follow
             room = layer_seconds - spent - 2 * (held[0] if held else 0.0)
             n_steps = min(steps, max(1, int(room / max(statistics.median(times), 1e-9)))) if times else 1
         final, res = train_block(*args, steps=n_steps, lr=lr, generator=generator, should_stop=stop, amp=data.amp,
-                                 step_window=window, **extra)
+                                 step_window=window, log=log, **extra)
         train_seconds += time.monotonic() - block_began
         if stopped["now"]:
             break
@@ -378,7 +392,10 @@ def run_round(state: FreeformState, ms, data: RoundData, c: float, alloc: Alloca
         log(f"ff block-ap layer {i + 1}/{ms.n_layers}: held mse {res.mse_before:.3e} -> {res.mse_after:.3e}, "
             f"{res.steps} steps, {res.seconds:.1f}s")
         if window is not None and not res.liger:
-            log(f"qc.speed: liger layer {i + 1} off: gap {res.liger_gap:.4f} of held mse")
+            if res.liger_why:
+                log(f"qc.speed: liger layer {i + 1} off: {res.liger_why}")
+            elif kernels.window_allowed():
+                log(f"qc.speed: liger layer {i + 1} off: gap {res.liger_gap:.4f} of held mse")
         if i + 1 < ms.n_layers:
             if once:
                 advance_student(sb, q_in, data.calls.kwargs[i], rows_call)
@@ -432,7 +449,7 @@ def find_lr(state: FreeformState, ms, data: RoundData, c: float, alloc: Allocati
             _, res = train_block(s_block, None if once else t_block, quantised, None if once else fp_in, q_in,
                                  data.train_rows, data.held_rows, data.calls.kwargs[0],
                                  steps=constants.FF_BLOCKAP_LR_PROBE_STEPS, lr=lr, generator=g,
-                                 step_times=times, amp=data.amp, step_window=window, **extra)
+                                 step_times=times, amp=data.amp, step_window=window, log=log, **extra)
             scored.append((res.mse_after if math.isfinite(res.mse_after) else math.inf, lr))
     finally:
         with torch.no_grad():

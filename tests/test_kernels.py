@@ -1,4 +1,4 @@
-"""C5 liger window and C6 8-bit AdamW (src/core/kernels.py). The model tests need CUDA and the optional packages (the
+"""C5 liger window (src/core/kernels.py). The model tests need CUDA and the optional packages (the
 A40 pod has both); the failure-path tests need neither."""
 import copy
 import sys
