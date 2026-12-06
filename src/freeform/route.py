@@ -784,6 +784,7 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
 
     points: list[tuple[float, float]] = []
     ladder, layer_seconds = 0, None
+    following = False
     for n in range(1, constants.FF_ROUND_MAX + 1):
         log(f"qc.freeform: block-ap round {n} at c={c:.4g} for r {r_target:.4f} ({budget:.0f}s for the layers)")
         rnd = blockap.run_round(state, ms, data, c, alloc, steps, lr, log, layer_seconds=layer_seconds,
@@ -837,14 +838,22 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
         if aim is None:
             c, ladder = rounds.next_round_c(points, r_target, ladder)
             continue
-        nxt = rounds.next_aimed_c(aim, e_target, points)
-        if nxt is None:
-            log(f"qc.aim: rounds done after round {n}: the proposal c={rounds.aimed_c(aim, e_target)[0]:.4g} is "
-                f"within {constants.FF_ROUND_MIN_STEP:.0%} of a c already run or not below the last round's c "
+        if not following:
+            nxt = rounds.next_aimed_c(aim, e_target, points)
+            if nxt is not None:
+                c, g, f_hat = nxt
+                log(f"qc.aim: round {n + 1} c={c:.4g} g={g:.4f} f_hat={f_hat:.4f} p={aim.p:.4f} e_target={e_target:.5f}")
+                continue
+            following = True
+            log(f"qc.aim: aim settled after round {n}: the proposal c={rounds.aimed_c(aim, e_target)[0]:.4g} is within "
+                f"{constants.FF_ROUND_MIN_STEP:.0%} of a c already run or not below the last round's c "
                 f"(r {points[-1][1]:.5f}, e_target {e_target:.5f})")
+        follow, why = rounds.follow_up_c(aim, e_target, points)
+        if follow is None:
+            log(f"qc.aim: rounds done after round {n}: {why}")
             break
-        c, g, f_hat = nxt
-        log(f"qc.aim: round {n + 1} c={c:.4g} g={g:.4f} f_hat={f_hat:.4f} p={aim.p:.4f} e_target={e_target:.5f}")
+        c, step, f_use = follow
+        log(f"qc.aim: round {n + 1} follow-up c={c:.4g} step={step:.4f} f_use={f_use:.4f} p={aim.p:.4f} e_target={e_target:.5f}")
 
     best = state.best
     if out and best is not None:

@@ -351,6 +351,10 @@ FF_AIM_FIT_MIN_E = 0.005
 FF_AIM_P_RANGE = (1.2, 4.0)
 # Evaluator minus miner r: log run 5 Dec 2026 783a4147 / c1f46a95: +0.0029 and +0.0044.
 FF_AIM_EVAL_GAP = 0.0045
+# Largest step of a follow-up round over the highest c that landed at or under the target: a design choice, no log fixes it.
+# Simulation of the RESCOPE-2 lock of 7 Dec 2026: 1.05 against 1.075 moves the mean S by under 0.1 %; when f falls as c rises
+# P(r > 1.045) falls from 6.0 % to 2.0 %; one step raises e by 10.8 % (p 2.11) and 13.2 % (p 2.54).
+FF_AIM_FOLLOW_MAX = 1.05
 
 # Ratio between the two candidates of a pair of parallel rounds: log `at alpha=5.811e-07, 6.165e-07` is 1.0609 in all
 # three rounds.

@@ -1,3 +1,4 @@
+import math
 import pytest
 from src.core import constants
 from src.freeform import recovery, rounds
@@ -79,3 +80,75 @@ def test_a_target_that_is_not_positive_gives_a_reason_not_an_exception():
     assert rounds.aim_off_reason(aim, float("nan")) is not None and rounds.aim_off_reason(aim, 0.0355) is None
     with pytest.raises(ValueError):
         recovery.aim_c(2.313e-05, 0.03565, -0.009, 0.3, 2.5, 1.075, 1.35)
+
+
+# ---- follow-up rounds (RESCOPE-2, section 4)
+
+AIM_B = lambda: rounds.aim_from(B, 4.046e-05, 1.03468)
+E_T = 0.0355
+
+def lands(aim, c, f):
+    return (c, 1 + (1 - f) * recovery.pre_error(c, aim.c_s, aim.e_s, aim.p))
+
+def follow(points, aim=None):
+    aim = aim or AIM_B()
+    return rounds.follow_up_c(aim, E_T, points)
+
+def check(res, c, step, f_use):
+    got, why = res
+    assert got is not None, why
+    assert got[0] == pytest.approx(c, rel=1e-4) and got[1] == pytest.approx(step, rel=1e-4) and got[2] == pytest.approx(f_use, rel=1e-4)
+    return got
+
+def test_t1_f035():
+    a = AIM_B(); check(follow([lands(a, 4.845584e-05, .35), lands(a, 4.959078e-05, .35)], a), 5.019015e-05, 1.012086, .35)
+
+def test_t2_f05():
+    a = AIM_B()
+    check(follow([lands(a, 4.845584e-05, .5), lands(a, 5.356648e-05, .5), lands(a, 5.462100e-05, .5)], a), 5.684431e-05, 1.040704, .5)
+
+def test_t3_f06_climbs_by_the_follow_max_then_by_the_aim():
+    a = AIM_B(); pts = [lands(a, 4.845584e-05, .6), lands(a, 5.462100e-05, .6)]
+    check(follow(pts, a), 5.735205e-05, 1.05, .6)
+    pts.append(lands(a, 5.735205e-05, .6)); check(follow(pts, a), 6.021965e-05, 1.05, .6)
+    pts.append(lands(a, 6.021965e-05, .6)); check(follow(pts, a), 6.319356e-05, 1.049384, .6)
+
+def test_t4_the_last_f_when_it_is_lower_than_the_mean():
+    a = AIM_B(); check(follow([lands(a, 4.845584e-05, .6), lands(a, 5.4621e-05, .5)], a), 5.684431e-05, 1.040704, .5)
+
+def test_t5_the_mean_when_it_is_lower_than_the_last():
+    a = AIM_B(); check(follow([lands(a, 4.845584e-05, .35), lands(a, 4.959078e-05, .45)], a), 5.207032e-05, 1.05, .40)
+
+def test_t6_an_infinite_landing_is_not_in_the_mean():
+    a = AIM_B()
+    check(follow([(6.0e-05, math.inf), lands(a, 4.845584e-05, .35), lands(a, 4.959078e-05, .35)], a), 5.019015e-05, 1.012086, .35)
+
+def test_t7_the_aim_reaches_a_c_that_landed_over_the_target():
+    a = AIM_B(); got, why = follow([lands(a, 4.845584e-05, .6), (4.990952e-05, 1.0356)], a)
+    assert got is None and "did not land at or under the target" in why
+
+def test_t8_a_landing_over_the_target_lowers_f_use():
+    a = AIM_B(); check(follow([lands(a, 4.845584e-05, .5), (5.0e-05, 1.037)], a), 4.902767e-05, 1.011801, 0.317094)
+
+def test_t9_no_round_landed_under_the_target():
+    a = AIM_B(); got, why = follow([lands(a, 4.845584e-05, 0.0), lands(a, 4.349450e-05, 0.0)], a)
+    assert got is None and "no round landed at or under the target" in why
+
+def test_t10_a_step_under_one_percent_is_not_run():
+    a = AIM_B(); got, why = follow([lands(a, 4.845584e-05, .31)], a)
+    assert got is None and "not more than 1%" in why
+
+def test_t11_f_is_capped_and_the_step_at_the_follow_max():
+    a = AIM_B(); check(follow([(4.845584e-05, 0.999)], a), 4.845584e-05 * 1.05, 1.05, 0.9)
+
+def test_t12_only_a_nan_landing_ends_the_rounds():
+    a = AIM_B(); got, why = follow([(4.845584e-05, math.nan)], a)
+    assert got is None
+
+def test_t13_the_other_task():
+    a = rounds.aim_from(A, 2.313e-05, 1.03565)
+    pts = [lands(a, c, .5) for c in (2.657071e-05, 2.887429e-05, 2.942714e-05)]
+    check(rounds.follow_up_c(a, 0.0355, pts), 3.033186e-05, 1.030744, .5)
+
+def test_the_follow_max_constant():
+    assert constants.FF_AIM_FOLLOW_MAX == 1.05
