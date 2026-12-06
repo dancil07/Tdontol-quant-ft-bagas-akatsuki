@@ -26,14 +26,14 @@ def run(monkeypatch, fake_rnd):
     layer_seconds of each run_round call and the log."""
     clock = StepClock(1500.0)
     given, lines = [], []
-    reserve = constants.STAGE_RESERVE_FACTOR * (GPU_LONGEST["measure"] + GPU_LONGEST["publish"])
+    slack = constants.FF_ROUND_POST_FLOOR           # the fake measurement takes no time: the floor of tail_slack
 
     class FakeMeasurer:
         longest = dict(GPU_LONGEST)
 
         def __call__(self, summary, c, alloc_, quantise_seconds, tag="gptq"):
             if len(given) == 1:
-                clock.left = BUDGET + reserve
+                clock.left = BUDGET + slack
             return SimpleNamespace(c=c, ratio=SimpleNamespace(r=1.04, se=0.01), score=1.0, note=tag)
 
     def fake_round(state, ms, data_, c, alloc_, steps, lr, log, layer_seconds=None, should_stop=None):
