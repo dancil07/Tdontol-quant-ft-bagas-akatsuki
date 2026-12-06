@@ -123,3 +123,23 @@ def next_aimed_c(aim: Aim, e_target: float, points: list[tuple[float, float]]) -
         if r_last - 1.0 > e_target and c >= c_last:
             return None
     return c, g, f_hat
+
+
+def follow_up_c(aim: Aim, e_target: float, points: list[tuple[float, float]]) -> tuple[tuple[float, float, float] | None, str]:
+    """((c, step, f_use), "") of a follow-up round, or (None, why) when the rounds are done."""
+    finite = [(c, r) for c, r in points if math.isfinite(r)]
+    under = [c for c, r in finite if r - 1.0 <= e_target]
+    if not under:
+        return None, "no round landed at or under the target"
+    fs = [recovery.recovery(r - 1.0, recovery.pre_error(c, aim.c_s, aim.e_s, aim.p)) for c, r in finite]
+    f_use = min(sum(fs) / len(fs), fs[-1])
+    base = max(under)
+    c = min(aim.c_s * (e_target / ((1.0 - f_use) * aim.e_s)) ** (1.0 / aim.p), base * constants.FF_AIM_FOLLOW_MAX)
+    if not math.isfinite(c) or c <= base * (1 + constants.FF_ROUND_MIN_STEP):
+        return None, (f"the aimed c={c:.4g} is not more than {constants.FF_ROUND_MIN_STEP:.0%} above c={base:.4g}, "
+                      f"the highest c that landed at or under the target (f_use {f_use:.4f})")
+    over = [c0 for c0, r0 in points if not (math.isfinite(r0) and r0 - 1.0 <= e_target)]
+    if over and c >= min(over) * (1 - constants.FF_ROUND_MIN_STEP):
+        return None, (f"the aimed c={c:.4g} reaches c={min(over):.4g}, which did not land at or under the target "
+                      f"(f_use {f_use:.4f})")
+    return (c, c / base, f_use), ""
