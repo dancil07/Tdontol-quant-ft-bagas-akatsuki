@@ -45,7 +45,8 @@ def steps_for(layers_seconds: float, n_layers: int, step_seconds: float) -> int:
 
 
 def tail_slack(post_seconds: float) -> float:
-    """Seconds kept back after a round's layers for measuring and publishing: the post time just measured times
+    """Seconds kept back after a round's layers for measuring and publishing: `post_seconds` (the caller passes the
+    larger of the post time just measured and the longest measurement plus the longest publication seen) times
     FF_ROUND_POST_FACTOR, at least FF_ROUND_POST_FLOOR."""
     return max(constants.FF_ROUND_POST_FLOOR, post_seconds * constants.FF_ROUND_POST_FACTOR)
 

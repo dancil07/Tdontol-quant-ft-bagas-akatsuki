@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.core import constants
-from src.freeform import alloc, blockap, route
+from src.freeform import alloc, blockap, rounds, route
 from tests.test_ff_blockap import data  # noqa: F401  (fixture)
 from tests.test_ff_collect import free_c, ready  # noqa: F401  (fixture)
 from tests.test_ff_rounds_reserve_measure import GPU_LONGEST, StepClock
@@ -26,7 +26,8 @@ def run(monkeypatch, fake_rnd):
     layer_seconds of each run_round call and the log."""
     clock = StepClock(1500.0)
     given, lines = [], []
-    slack = constants.FF_ROUND_POST_FLOOR           # the fake measurement takes no time: the floor of tail_slack
+    # the fake measurement takes no time: the base of tail_slack is the longest measurement plus publication seen
+    slack = rounds.tail_slack(GPU_LONGEST["measure"] + GPU_LONGEST["publish"])
 
     class FakeMeasurer:
         longest = dict(GPU_LONGEST)
