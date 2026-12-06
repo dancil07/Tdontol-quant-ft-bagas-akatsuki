@@ -53,8 +53,9 @@ def test_the_reading_is_cached_until_reset(monkeypatch):
     assert ablate.off("cycles") and not ablate.off("average")
 
 
-def test_the_names_are_the_six_mechanisms():
-    assert ablate.NAMES == frozenset({"lr_finder", "average", "cycles", "blockap", "foreign_cap", "format_check", "aim_recovery"})
+def test_the_names_are_the_mechanisms_aim_recovery_and_the_speed_switches():
+    assert ablate.NAMES == frozenset({"lr_finder", "average", "cycles", "blockap", "foreign_cap", "format_check", "aim_recovery",
+                                      "teacher_once", "adamw_fused", "grid_one_div"})
 
 
 # ---- unset variable

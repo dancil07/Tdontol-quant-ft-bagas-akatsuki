@@ -4,7 +4,7 @@ The forward pass rounds the latent to an integer level (straight-through), multi
 (straight-through), so the weight the block sees is the weight the decoder rebuilds from the levels."""
 import torch
 
-from src.core import constants
+from src.core import ablate, constants
 from src.freeform import sic
 
 
@@ -34,7 +34,11 @@ class GridLinear(torch.nn.Module):
 
     def weight(self) -> torch.Tensor:
         """float32 holding the BF16 weight: (row_scale x col_scale) x level, rounded to BF16, gradients straight through."""
-        level = _ste(self._rounded(), self.latent / self.grid)
+        if ablate.off("grid_one_div"):
+            level = _ste(self._rounded(), self.latent / self.grid)      # the two divisions of the earlier code
+        else:
+            ratio = self.latent / self.grid                             # one division, for the rounding and the STE
+            level = _ste(torch.round(ratio).clamp(sic._INT32_LOW, sic._INT32_HIGH), ratio)
         w = self.grid * level
         return _ste(sic.round_bf16(w), w)
 
