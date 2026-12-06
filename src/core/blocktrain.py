@@ -111,6 +111,58 @@ def advance(student_block, teacher_block, fp_in: torch.Tensor, q_in: torch.Tenso
         q_in[i:j] = forward(student_block, q_in[i:j], kwargs, s_dtype).to(q_in.dtype)
 
 
+@torch.no_grad()
+def advance_teacher(teacher_block, fp_in: torch.Tensor, kwargs: dict, rows_per_call: int) -> None:
+    """Overwrite fp_in, in place and without a second copy, with the teacher block's output: the targets of the block
+    that is about to be trained, and at the same time the teacher path's input of the block after it."""
+    t_dtype = block_dtype(teacher_block, fp_in.dtype)
+    for i in range(0, fp_in.shape[0], rows_per_call):
+        j = min(i + rows_per_call, fp_in.shape[0])
+        fp_in[i:j] = forward(teacher_block, fp_in[i:j], kwargs, t_dtype).to(fp_in.dtype)
+
+
+@torch.no_grad()
+def advance_student(student_block, q_in: torch.Tensor, kwargs: dict, rows_per_call: int) -> None:
+    """Overwrite q_in, in place, with the frozen student block's output."""
+    s_dtype = block_dtype(student_block, q_in.dtype)
+    for i in range(0, q_in.shape[0], rows_per_call):
+        j = min(i + rows_per_call, q_in.shape[0])
+        q_in[i:j] = forward(student_block, q_in[i:j], kwargs, s_dtype).to(q_in.dtype)
+
+
+@torch.no_grad()
+def held_mse_to_target(student_block, targets: torch.Tensor, q_in: torch.Tensor, rows: torch.Tensor,
+                       kwargs: dict) -> float:
+    """held_mse against stored targets (the teacher block's output, from `advance_teacher`) instead of a teacher block
+    run: same slices, same float64 sums, and nan on no rows."""
+    s_dtype = block_dtype(student_block, q_in.dtype)
+    step = 4 * constants.BLOCKAP_ROWS_PER_STEP
+    total, count = 0.0, 0
+    for start in range(0, int(rows.numel()), step):
+        part = rows[start:start + step]
+        out = forward(student_block, q_in[part], kwargs, s_dtype).float()
+        diff = (out - targets[part].float()).pow(2)
+        total += float(diff.sum(dtype=torch.float64))
+        count += diff.numel()
+        del out, diff
+    return total / count if count else float("nan")
+
+
+def make_adamw(params, lr: float) -> tuple[torch.optim.AdamW, str]:
+    """AdamW without weight decay; the fused kernel when the parameters are on CUDA and the lab switch `adamw_fused` is
+    not off, else (or when the fused one cannot be built) the plain one. Returns (optimizer, why it is not fused: "" when it is)."""
+    from src.core import ablate
+    params = list(params)
+    if ablate.off("adamw_fused"):
+        return torch.optim.AdamW(params, lr=lr, weight_decay=0.0), "ablation"
+    if not params or params[0].device.type != "cuda":
+        return torch.optim.AdamW(params, lr=lr, weight_decay=0.0), "not a CUDA device"
+    try:
+        return torch.optim.AdamW(params, lr=lr, weight_decay=0.0, fused=True), ""
+    except Exception as e:                                    # a torch build without the kernel: the plain optimizer
+        return torch.optim.AdamW(params, lr=lr, weight_decay=0.0), f"fused construction failed: {type(e).__name__}"
+
+
 def release_cached(device) -> None:
     """On a CUDA device: collect garbage and hand the allocator's cached blocks back; nothing elsewhere."""
     if torch.device(device).type == "cuda":
