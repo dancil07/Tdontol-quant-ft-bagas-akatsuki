@@ -214,6 +214,19 @@ BLOCK_REPLAY_TOLERANCE = 1e-3
 # healthy block differs by about 1e-4.
 BLOCK_AMP_MAX_REL_MSE = 1e-2
 
+# Which liger-kernel patches the step window installs (rope, rms_norm, swiglu; never the loss kernels): all three, as the
+# kill test measured (RESCOPE-1 5.2): the share of the held mse that the window forward differs by was at most 0.0036 for every
+# component and for the three together, in all four cells. Never the loss kernels. Changed here and nowhere else.
+# source: log `liger_scan_s0.json` (bench/results/liger_scan, liger-kernel 0.8.2, 7 Dec 2026), spike REPORT.md Q2
+LIGER_ROPE = True
+LIGER_RMS_NORM = True
+LIGER_SWIGLU = True
+
+# Largest share of a block's held mse that the step window's forward may differ from the original forward by (gap gate, per
+# train_block call): at 0.005 the excess error left in the original forward is at most 1 % of the final held mse while the
+# block improves by at least half. RESCOPE-1 5.1b (an inferred least-squares bound), log `liger_scan_s0.json`: 0.0021 to 0.0036.
+LIGER_MAX_GAP = 0.005
+
 # Share of the time budget block-AP may use: log `block-ap` took 1214 of 3532 seconds, 1319 of 3531 and 2119 of 5334
 # (public tournament logs)
 BLOCKAP_TIME_SHARE = 0.38
