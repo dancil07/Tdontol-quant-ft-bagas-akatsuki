@@ -214,19 +214,6 @@ BLOCK_REPLAY_TOLERANCE = 1e-3
 # healthy block differs by about 1e-4.
 BLOCK_AMP_MAX_REL_MSE = 1e-2
 
-# Which liger-kernel patches the step window installs (rope, rms_norm, swiglu; never the loss kernels): all three, as the
-# kill test measured (RESCOPE-1 5.2): the share of the held mse that the window forward differs by was at most 0.0036 for every
-# component and for the three together, in all four cells. Never the loss kernels. Changed here and nowhere else.
-# source: log `liger_scan_s0.json` (bench/results/liger_scan, liger-kernel 0.8.2, 7 Dec 2026), spike REPORT.md Q2
-LIGER_ROPE = True
-LIGER_RMS_NORM = True
-LIGER_SWIGLU = True
-
-# Largest share of a block's held mse that the step window's forward may differ from the original forward by (gap gate, per
-# train_block call): at 0.005 the excess error left in the original forward is at most 1 % of the final held mse while the
-# block improves by at least half. RESCOPE-1 5.1b (an inferred least-squares bound), log `liger_scan_s0.json`: 0.0021 to 0.0036.
-LIGER_MAX_GAP = 0.005
-
 # Share of the time budget block-AP may use: log `block-ap` took 1214 of 3532 seconds, 1319 of 3531 and 2119 of 5334
 # (public tournament logs)
 BLOCKAP_TIME_SHARE = 0.38
@@ -347,28 +334,6 @@ FF_ROUND_MIN_STEP = 0.01
 FF_ROUND_LADDER_FIRST = 0.02
 FF_ROUND_LADDER_NEXT = 0.01
 
-# Bidik-Pulih (aim at the recovery of block-AP). Sources are named per constant.
-# Start value of the recovery share f of a round; log run 5 Dec 2026 783a4147 / c1f46a95: the measured f was 0.33-0.50.
-FF_AIM_F0 = 0.30
-# Weight of that start value against one measured round: a design choice (no log fixes it).
-FF_AIM_W0 = 0.5
-# Cap of f. By the code's definition (1 - e_post / e_pre) the f of round 1 of log run 5 Dec 2026 783a4147 is 0.534; 0.6 is a little above.
-FF_AIM_F_MAX = 0.6
-# Smallest step over the gptq winner's c: the same as FF_ROUND_FIRST_FACTOR (source: log run 5 Dec 2026, see FF_ROUND_FIRST_FACTOR above).
-FF_AIM_G_MIN = 1.075
-# Largest step: a proposal of the PLAN simulation (PLAN 20261207 3.1). In log run 5 Dec 2026 the real rounds sat at g 1.070 and 1.087-1.299.
-FF_AIM_G_MAX = 1.35
-# Points with an excess under 0.005 do not enter the fit of the exponent: a noise floor from log run 5 Dec 2026 783a4147 / c1f46a95.
-FF_AIM_FIT_MIN_E = 0.005
-# Allowed range of the fitted exponent; log run 5 Dec 2026 783a4147 / c1f46a95 fitted 2.54 and 2.11.
-FF_AIM_P_RANGE = (1.2, 4.0)
-# Evaluator minus miner r: log run 5 Dec 2026 783a4147 / c1f46a95: +0.0029 and +0.0044.
-FF_AIM_EVAL_GAP = 0.0045
-# Largest step of a follow-up round over the highest c that landed at or under the target: a design choice, no log fixes it.
-# Simulation of the RESCOPE-2 lock of 7 Dec 2026: 1.05 against 1.075 moves the mean S by under 0.1 %; when f falls as c rises
-# P(r > 1.045) falls from 6.0 % to 2.0 %; one step raises e by 10.8 % (p 2.11) and 13.2 % (p 2.54).
-FF_AIM_FOLLOW_MAX = 1.05
-
 # Ratio between the two candidates of a pair of parallel rounds: log `at alpha=5.811e-07, 6.165e-07` is 1.0609 in all
 # three rounds.
 FF_ROUND_PAIR_RATIO = 1.061
@@ -383,13 +348,6 @@ FF_BLOCKAP_MAX_STEPS = 1488
 # Least share of the last round's layer time a trimmed round may get: log shows a round trimmed to 586 of 754 s run
 # and one of 477 of 741 s not run.
 FF_ROUND_MIN_TRIM = 0.7
-
-# Time kept back after a block-AP round for what follows its layers (measure, publish): least 30 s and 1.5 x the larger of
-# the post time of the round just done and the longest measurement plus publication seen. Source: text-tourn
-# scripts/planner_clock.py:126-127 (RESERVE_FLOOR_SECS = 30.0, RESERVE_K = 1.5) and :202-203 (the write time is always
-# in the base); log 5 Dec 783a4147 (`the last round's layers 628s and post 74s`).
-FF_ROUND_POST_FLOOR = 30.0
-FF_ROUND_POST_FACTOR = 1.5
 
 # Most block-AP rounds: log of run A stops after `block-ap round 6` with 469 s left.
 FF_ROUND_MAX = 6

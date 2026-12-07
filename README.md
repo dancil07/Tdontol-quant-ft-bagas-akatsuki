@@ -60,7 +60,7 @@ Variabel lingkungan (`src/core/contract.py`):
 | `QUANT_CALIBRATION_PATH` | wajib, path file kalibrasi |
 | `QUANT_SPEC` | alternatif `--quant-spec` untuk track `fixed` |
 | `BASELINE_STATS_PATH` | opsional, path JSON statistik baseline |
-| `QT_ABLATE` | opsional, daftar nama mekanisme yang dimatikan, dipisah koma; hanya untuk pengukuran lab, validator tidak pernah mengisinya. Nama yang dikenal (`src/core/ablate.py`): `lr_finder`, `average`, `cycles`, `blockap`, `foreign_cap`, `format_check`, `aim_recovery`, `teacher_once`, `adamw_fused`, `liger`. Kosong atau tidak diisi: tidak ada yang dimatikan; nama tak dikenal diabaikan dan dicatat di log worker |
+| `QT_ABLATE` | opsional, daftar nama mekanisme yang dimatikan, dipisah koma; hanya untuk pengukuran lab, validator tidak pernah mengisinya. Nama yang dikenal (`src/core/ablate.py`): `lr_finder`, `average`, `cycles`, `blockap`, `foreign_cap`, `format_check`. Kosong atau tidak diisi: tidak ada yang dimatikan; nama tak dikenal diabaikan dan dicatat di log worker |
 | `PYTORCH_CUDA_ALLOC_CONF` | opsional; bila tidak ada, supervisor mengisinya `expandable_segments:True` untuk worker (`src/main.py`) |
 
 Tata letak path yang diturunkan dari argumen: model di `<cache-root>/models/<model>`, data train di `<cache-root>/datasets/<task-id>_train_data.json`, output di `<checkpoints-root>/<task-id>/<expected-repo-name>`, scratch di `<checkpoints-root>/_scratch/<task-id>`.

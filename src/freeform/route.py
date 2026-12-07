@@ -705,10 +705,8 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
                        regime: str = "normal") -> list[Candidate]:
     """Block-AP rounds after the gptq stage, for as long as the clock allows: each round trains every block at a
     coarser c than the gptq winner, is measured and published like a gptq candidate. Returns the round candidates.
-    With the gptq stage's `measurer`, the time kept back after the first round is at least STAGE_RESERVE_FACTOR x (the
-    longest measurement plus the longest publication seen: what a round needs after its layers). After a later round
-    it is rounds.tail_slack of max(the post time of the round just done, the longest measurement plus the longest
-    publication seen in this run): a round that was not published measures only, and the next one is published."""
+    With the gptq stage's `measurer`, the time kept back after a round is at least STAGE_RESERVE_FACTOR x (the longest
+    measurement plus the longest publication seen: what a round needs after its layers), also for the first round."""
     import math
     import torch
     from src.core.loss import price_z
@@ -750,29 +748,10 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
         return min(pool, key=lambda c: c.score).ratio.se if pool else None
 
     r_target = rounds.round_target(target.knee, target.penalty_curvature, best_se(), price_z(regime))
-    aim = None
-    if ablate.off("aim_recovery"):
-        log("qc.aim: off: ablation aim_recovery")
-    elif initial.ratio is None:
-        log("qc.aim: off: the gptq winner has no measured ratio")
-    else:
-        aim, why = rounds.aim_or_reason(gptq_points, initial.c, initial.ratio.r)
-        if aim is None:
-            log(f"qc.aim: off: no usable fit: {why}")
-    if aim is not None:
-        e_target = rounds.aim_target(r_target, target.knee)
-        why = rounds.aim_off_reason(aim, e_target)
-        if why is not None:
-            log(f"qc.aim: off: {why}")
-            aim = None
-    if aim is not None:
-        c, g, f_hat = rounds.aimed_c(aim, e_target)
-        log(f"qc.aim: round 1 c={c:.4g} g={g:.4f} f_hat={f_hat:.4f} p={aim.p:.4f} e_target={e_target:.5f}")
-    else:
-        c = rounds.first_round_c(gptq_points, r_target)
+    c = rounds.first_round_c(gptq_points, r_target)
     if ablate.off("lr_finder"):
         log("qc.freeform: block-ap lr probe skipped: ablation")
-    lr, step_seconds = blockap.find_lr(state, ms, data, c, alloc, torch.Generator().manual_seed(0), log=log)
+    lr, step_seconds = blockap.find_lr(state, ms, data, c, alloc, torch.Generator().manual_seed(0))
     log(f"qc.freeform: block-ap lr {lr:g}")
     if clock.remaining() <= 0:
         return skip("no time left after the learning-rate probe")
@@ -785,9 +764,7 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
         return skip(f"{budget:.0f}s for the layers is too little at {step_seconds * 1000:.1f} ms a step")
 
     points: list[tuple[float, float]] = []
-    ladder = 0
-    layer_seconds: float | None = budget / ms.n_layers      # round 1 is bounded per layer, steps stay the upper limit
-    following = False
+    ladder, layer_seconds = 0, None
     for n in range(1, constants.FF_ROUND_MAX + 1):
         log(f"qc.freeform: block-ap round {n} at c={c:.4g} for r {r_target:.4f} ({budget:.0f}s for the layers)")
         rnd = blockap.run_round(state, ms, data, c, alloc, steps, lr, log, layer_seconds=layer_seconds,
@@ -803,17 +780,11 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
         post_seconds = time.time() - post_began
         out.append(cand)
         points.append((c, cand.ratio.r))
-        if aim is not None:
-            f_round = rounds.observe(aim, c, cand.ratio.r)
-            log(f"qc.aim: round {n} landed r={cand.ratio.r:.5f} recovery={f_round:.4f}")
         if on_round is not None:
             on_round(n)
         if n == constants.FF_ROUND_MAX:
             break
-        longest = measurer.longest
-        one_post = longest.get("measure", longest["evaluate"]) + longest["publish"]     # one measurement and one publication
-        next_budget = rounds.next_layers_budget(clock.remaining(), layers_seconds,
-                                                rounds.tail_slack(max(post_seconds, one_post)))
+        next_budget = rounds.next_layers_budget(clock.remaining(), layers_seconds, max(post_seconds, reserve()))
         if next_budget is None:
             log(f"qc.freeform: block-ap stopped after round {n}: {clock.remaining():.0f}s left, the last round's "
                 f"layers {layers_seconds:.0f}s and post {post_seconds:.0f}s")
@@ -835,31 +806,7 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
             layer_seconds = per_layer
         budget = next_budget
         r_target = rounds.round_target(target.knee, target.penalty_curvature, best_se(), price_z(regime))
-        if aim is not None:
-            e_target = rounds.aim_target(r_target, target.knee)
-            why = rounds.aim_off_reason(aim, e_target)
-            if why is not None:
-                log(f"qc.aim: off: {why}")
-                aim = None
-        if aim is None:
-            c, ladder = rounds.next_round_c(points, r_target, ladder)
-            continue
-        if not following:
-            nxt = rounds.next_aimed_c(aim, e_target, points)
-            if nxt is not None:
-                c, g, f_hat = nxt
-                log(f"qc.aim: round {n + 1} c={c:.4g} g={g:.4f} f_hat={f_hat:.4f} p={aim.p:.4f} e_target={e_target:.5f}")
-                continue
-            following = True
-            log(f"qc.aim: aim settled after round {n}: the proposal c={rounds.aimed_c(aim, e_target)[0]:.4g} is within "
-                f"{constants.FF_ROUND_MIN_STEP:.0%} of a c already run or not below the last round's c "
-                f"(r {points[-1][1]:.5f}, e_target {e_target:.5f})")
-        follow, why = rounds.follow_up_c(aim, e_target, points)
-        if follow is None:
-            log(f"qc.aim: rounds done after round {n}: {why}")
-            break
-        c, step, f_use = follow
-        log(f"qc.aim: round {n + 1} follow-up c={c:.4g} step={step:.4f} f_use={f_use:.4f} p={aim.p:.4f} e_target={e_target:.5f}")
+        c, ladder = rounds.next_round_c(points, r_target, ladder)
 
     best = state.best
     if out and best is not None:
