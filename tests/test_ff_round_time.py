@@ -61,6 +61,7 @@ def run(monkeypatch, n_layers, remaining, step_seconds, round_seconds, post, aft
     monkeypatch.setattr(blockap, "find_lr", lambda *a, **k: (0.01, step_seconds))
     monkeypatch.setattr(blockap, "run_round", fake_round)
     monkeypatch.setattr(constants, "FF_ROUND_MAX", max_rounds)
+    monkeypatch.setattr(constants, "FF_ROUND_PLAN_TRIM", 2.0)     # these scenarios are two-round plans
     best = SimpleNamespace(alloc="a", c=1e-4, ratio=SimpleNamespace(r=1.05, se=0.01), priced=1.0, bytes=1, score=2.0)
     state = SimpleNamespace(best=best, trials={"a": [SimpleNamespace(c=1e-5, r=1.01), SimpleNamespace(c=1e-4, r=1.05)]})
     task = SimpleNamespace(target=SimpleNamespace(knee=1.1, penalty_curvature=1.0))

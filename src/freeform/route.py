@@ -783,8 +783,14 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
     log(f"qc.freeform: block-ap lr {lr:g}")
     if clock.remaining() <= 0:
         return skip("no time left after the learning-rate probe")
-    budget = min(rounds.first_layers_budget(clock.remaining()), clock.remaining() - reserve()) if shared else \
-        rounds.first_layers_budget(clock.remaining())
+    if shared:
+        one_post = measurer.longest.get("measure", measurer.longest["evaluate"]) + measurer.longest["publish"]
+        planned, n_planned = rounds.planned_first_budget(clock.remaining(), one_post)
+        log(f"qc.freeform: block-ap plans {n_planned} rounds: {planned:.0f}s for the layers of the first of "
+            f"{clock.remaining():.0f}s left, {one_post:.0f}s for one measurement and publication")
+        budget = min(planned, clock.remaining() - reserve())
+    else:
+        budget = rounds.first_layers_budget(clock.remaining())
     if budget <= 0:
         return skip(f"{clock.remaining():.0f}s left, {reserve():.0f}s are kept for one evaluation and one publication")
     steps = rounds.steps_for(budget, ms.n_layers, step_seconds)

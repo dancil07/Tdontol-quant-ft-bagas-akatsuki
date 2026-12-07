@@ -37,6 +37,23 @@ def first_layers_budget(remaining_seconds: float) -> float:
     return constants.FF_ROUND_FIRST_SHARE * remaining_seconds
 
 
+def planned_first_budget(remaining_seconds: float, post_seconds: float) -> tuple[float, int]:
+    """(layer seconds of the first round, rounds planned). Three rounds at FF_ROUND_THREE_SHARE when, by the budgets of
+    next_layers_budget with the slack of tail_slack, the second round is a full one and the third gets at least
+    FF_ROUND_PLAN_TRIM of it; else the two-round share FF_ROUND_FIRST_SHARE. `post_seconds` is one measurement plus one
+    publication."""
+    two = constants.FF_ROUND_FIRST_SHARE * remaining_seconds
+    three = constants.FF_ROUND_THREE_SHARE * remaining_seconds
+    slack = tail_slack(post_seconds)
+    left = remaining_seconds - three - post_seconds
+    second = next_layers_budget(left, three, slack)
+    if second is not None and second >= three:
+        third = next_layers_budget(left - second - post_seconds, second, slack)
+        if third is not None and third >= constants.FF_ROUND_PLAN_TRIM * second:
+            return three, 3
+    return two, 2
+
+
 def steps_for(layers_seconds: float, n_layers: int, step_seconds: float) -> int:
     """Steps per block that fit the layer time, in multiples of 4, at most FF_BLOCKAP_MAX_STEPS."""
     if step_seconds <= 0:

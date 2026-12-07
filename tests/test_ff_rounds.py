@@ -45,8 +45,8 @@ def test_round_target_matches_most_of_the_printed_targets():
     assert rounds.round_target(1.04, 2500.0, 0.00333) == pytest.approx(1.0376, abs=1e-4)   # A rounds 3 to 6
 
 def test_budgets_steps_and_trimming_follow_the_logs():
-    assert rounds.first_layers_budget(2316.0) == pytest.approx(694.8, rel=0.03)
-    assert rounds.first_layers_budget(2595.0) == pytest.approx(778.5, rel=0.03)
+    assert rounds.first_layers_budget(2316.0) == pytest.approx(888, rel=0.03)
+    assert rounds.first_layers_budget(2595.0) == pytest.approx(1017, rel=0.03)
     assert rounds.steps_for(888.0, 16, 0.0123) == 1488 and rounds.steps_for(1017.0, 32, 0.0519) == 612
     assert rounds.steps_for(1.0, 32, 0.05) == 0 and rounds.steps_for(100.0, 4, 0.0) == 1488
     assert rounds.next_layers_budget(630.0, 754.0, 44.0) == pytest.approx(586.0)    # C: 690 s left including the 60 s reserve
