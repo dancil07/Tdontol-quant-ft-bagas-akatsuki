@@ -61,7 +61,6 @@ def run(monkeypatch, n_layers, remaining, step_seconds, round_seconds, post, aft
     monkeypatch.setattr(blockap, "find_lr", lambda *a, **k: (0.01, step_seconds))
     monkeypatch.setattr(blockap, "run_round", fake_round)
     monkeypatch.setattr(constants, "FF_ROUND_MAX", max_rounds)
-    monkeypatch.setattr(constants, "FF_ROUND_PLAN_TRIM", 2.0)     # these scenarios are two-round plans
     best = SimpleNamespace(alloc="a", c=1e-4, ratio=SimpleNamespace(r=1.05, se=0.01), priced=1.0, bytes=1, score=2.0)
     state = SimpleNamespace(best=best, trials={"a": [SimpleNamespace(c=1e-5, r=1.01), SimpleNamespace(c=1e-4, r=1.05)]})
     task = SimpleNamespace(target=SimpleNamespace(knee=1.1, penalty_curvature=1.0))
@@ -79,7 +78,7 @@ def log_783a4147_round(layer_seconds):
 
 
 def test_round_1_gets_a_time_per_layer_and_the_steps_stay_the_upper_bound(monkeypatch):
-    remaining = 480.0 / constants.FF_ROUND_FIRST_SHARE                           # first_layers_budget = 480 s (the reserve of 74 s does not bind)
+    remaining = 480.0 / 0.39                           # first_layers_budget = 480 s (the reserve of 74 s does not bind)
     calls, text = run(monkeypatch, 32, remaining, 0.0152, log_783a4147_round, post=74.0, after_round1=624.0)
     assert len(calls) == 2, text
     steps, layer_seconds = calls[0]
@@ -88,7 +87,7 @@ def test_round_1_gets_a_time_per_layer_and_the_steps_stay_the_upper_bound(monkey
 
 
 def test_the_783a4147_scenario_round_1_is_533_seconds_and_round_2_runs(monkeypatch):
-    remaining = 480.0 / constants.FF_ROUND_FIRST_SHARE
+    remaining = 480.0 / 0.39
     seconds_seen = []
 
     def recording(layer_seconds):
@@ -107,7 +106,7 @@ def test_the_783a4147_scenario_round_1_is_533_seconds_and_round_2_runs(monkeypat
 def test_the_time_kept_back_is_1_5_times_the_measured_post_time(monkeypatch):
     # 600 s left after round 1: with the post time 74 s the slack is 111 s and 489 s are 0.92 x 533 (a trimmed round); with
     # the old max(post, reserve) = 74 s the round would have had 526 s.
-    calls, text = run(monkeypatch, 32, 480.0 / constants.FF_ROUND_FIRST_SHARE, 0.0152, log_783a4147_round, post=74.0, after_round1=600.0)
+    calls, text = run(monkeypatch, 32, 480.0 / 0.39, 0.0152, log_783a4147_round, post=74.0, after_round1=600.0)
     assert len(calls) == 2, text
     assert calls[1][1] == pytest.approx((600.0 - 111.0 - 53.0) / 32)
 
@@ -134,7 +133,7 @@ def test_a_round_keeps_back_one_measurement_and_one_publication_after_a_round_th
     longest = {"evaluate": 74.0, "measure": 6.0, "publish": 83.0}
     assert rounds.tail_slack(89) == 133.5
     assert rounds.next_layers_budget(624, 533, 133.5) == 490.5
-    calls, text = run(monkeypatch, 32, 480.0 / constants.FF_ROUND_FIRST_SHARE, 0.0152, log_783a4147_round, post=6.0, after_round1=624.0, longest=longest)
+    calls, text = run(monkeypatch, 32, 480.0 / 0.39, 0.0152, log_783a4147_round, post=6.0, after_round1=624.0, longest=longest)
     assert len(calls) == 2, text
     assert calls[1][1] == pytest.approx((624.0 - 133.5 - 53.0) / 32)          # the old base 6 s gave (624 - 30 - 53) / 32
     assert "stopped after round 1" not in text

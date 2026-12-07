@@ -323,11 +323,6 @@ SEARCH_MAX_EVALUATIONS = 6
 # evaluations, even one whose fourth score is `inf`; the other three logs (public tournament logs) show at most four
 SEARCH_MAX_EVALUATIONS_ALTERNATIVE = 4
 
-# Largest share of the time left that the alternative allocations together may be expected to take when block-AP rounds
-# follow; above it they are not tried and the time goes to the rounds. A design choice between two measured runs:
-# log run 7 Dec 2026 783a4147 (41 %: the four took 1017 s for 0.4 % of the bytes) and c1f46a95 (15 %: 1396 s unused).
-FF_ALT_TIME_SHARE = 0.25
-
 # Share of the target excess (r - 1) below which more evaluations are added: our own choice; in the target log (public tournament log) the third evaluation is always above it
 SEARCH_LOW_FRACTION = 0.8
 
@@ -381,16 +376,6 @@ FF_ROUND_PAIR_RATIO = 1.061
 # Share of the remaining time the layers of the first round take: log `(888s for the layers)` of about 2316 s left and
 # `(1017s ...)` of about 2595 s.
 FF_ROUND_FIRST_SHARE = 0.39
-
-# Share of the remaining time the layers of the first round take when three rounds are planned (the aim needs two
-# landed rounds before its follow-up step): three layer budgets and their post-processing then fit in the time left.
-# Source: log run 7 Dec 2026 783a4147 (at 0.39 two rounds ran and `243s left` stopped the third).
-FF_ROUND_THREE_SHARE = 0.30
-
-# Least share of the second round's layer time the third must get, by the budgets, for three rounds to be planned:
-# above FF_ROUND_MIN_TRIM so that a round that overruns still leaves a third. A design choice; the overruns seen are
-# small: log run 7 Dec 2026 783a4147 (`745s for the layers` took 753.2 s, `753s` took 732.3 s).
-FF_ROUND_PLAN_TRIM = 0.85
 
 # Most steps of one block in a block-AP round: log `1488 steps` in all rounds of runs A and B.
 FF_BLOCKAP_MAX_STEPS = 1488

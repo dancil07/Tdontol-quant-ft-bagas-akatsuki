@@ -664,22 +664,15 @@ def run_stages(task, ms, publisher, clock, prepared, log, seq_tokens: int | None
     first_trial = trial_of(first_cand)
     default_trials = run(A.DEFAULT, first_trial)
     points = [(t.c, t.r) for t in default_trials]
-    rho = getattr(prepared.regime, "rho_cal", math.nan)
-    blockap_follows = not template_task and math.isfinite(rho) and rho < constants.REGIME_RHO_CAL
-    alternatives = A.alternatives()
-    fit, cost = search.alternatives_fit(longest["evaluate"], longest["publish"], clock.remaining(), len(alternatives))
-    if not search.settled(points, target.knee, r_target(default_trials)):
-        log(f"qc.freeform: alternatives skipped: the search did not settle (last r={points[-1][1]:.5f})")
-    elif blockap_follows and enough_time() and not fit:
-        log(f"qc.freeform: alternatives skipped: they would take about {cost:.0f}s, more than "
-            f"{constants.FF_ALT_TIME_SHARE:.0%} of the {clock.remaining():.0f}s left; the time goes to block-ap rounds")
-    else:
-        for alt in alternatives:
+    if search.settled(points, target.knee, r_target(default_trials)):
+        for alt in A.alternatives():
             if not enough_time():
                 log("qc.freeform: alternatives stopped: not enough time left")
                 break
             log(f"qc.freeform: alternative allocation {alt}")
             run(alt, None)
+    else:
+        log(f"qc.freeform: alternatives skipped: the search did not settle (last r={points[-1][1]:.5f})")
 
     best = st.best
     if best is None:
@@ -783,14 +776,8 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
     log(f"qc.freeform: block-ap lr {lr:g}")
     if clock.remaining() <= 0:
         return skip("no time left after the learning-rate probe")
-    if shared:
-        one_post = measurer.longest.get("measure", measurer.longest["evaluate"]) + measurer.longest["publish"]
-        planned, n_planned = rounds.planned_first_budget(clock.remaining(), one_post)
-        log(f"qc.freeform: block-ap plans {n_planned} rounds: {planned:.0f}s for the layers of the first of "
-            f"{clock.remaining():.0f}s left, {one_post:.0f}s for one measurement and publication")
-        budget = min(planned, clock.remaining() - reserve())
-    else:
-        budget = rounds.first_layers_budget(clock.remaining())
+    budget = min(rounds.first_layers_budget(clock.remaining()), clock.remaining() - reserve()) if shared else \
+        rounds.first_layers_budget(clock.remaining())
     if budget <= 0:
         return skip(f"{clock.remaining():.0f}s left, {reserve():.0f}s are kept for one evaluation and one publication")
     steps = rounds.steps_for(budget, ms.n_layers, step_seconds)
