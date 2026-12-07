@@ -664,15 +664,22 @@ def run_stages(task, ms, publisher, clock, prepared, log, seq_tokens: int | None
     first_trial = trial_of(first_cand)
     default_trials = run(A.DEFAULT, first_trial)
     points = [(t.c, t.r) for t in default_trials]
-    if search.settled(points, target.knee, r_target(default_trials)):
-        for alt in A.alternatives():
+    rho = getattr(prepared.regime, "rho_cal", math.nan)
+    blockap_follows = not template_task and math.isfinite(rho) and rho < constants.REGIME_RHO_CAL
+    alternatives = A.alternatives()
+    fit, cost = search.alternatives_fit(longest["evaluate"], longest["publish"], clock.remaining(), len(alternatives))
+    if not search.settled(points, target.knee, r_target(default_trials)):
+        log(f"qc.freeform: alternatives skipped: the search did not settle (last r={points[-1][1]:.5f})")
+    elif blockap_follows and enough_time() and not fit:
+        log(f"qc.freeform: alternatives skipped: they would take about {cost:.0f}s, more than "
+            f"{constants.FF_ALT_TIME_SHARE:.0%} of the {clock.remaining():.0f}s left; the time goes to block-ap rounds")
+    else:
+        for alt in alternatives:
             if not enough_time():
                 log("qc.freeform: alternatives stopped: not enough time left")
                 break
             log(f"qc.freeform: alternative allocation {alt}")
             run(alt, None)
-    else:
-        log(f"qc.freeform: alternatives skipped: the search did not settle (last r={points[-1][1]:.5f})")
 
     best = st.best
     if best is None:
