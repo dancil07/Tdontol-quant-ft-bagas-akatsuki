@@ -107,6 +107,16 @@ def settled(points: list[tuple[float, float]], knee: float, r_target: float) -> 
     return math.isfinite(r) and r <= knee and not _low(r, r_target)
 
 
+def alternatives_fit(evaluate_seconds: float, publish_seconds: float, remaining_seconds: float,
+                     n_alternatives: int) -> tuple[bool, float]:
+    """(whether the alternative allocations are cheap enough to try, their estimated cost in seconds): each takes
+    SEARCH_MAX_EVALUATIONS_ALTERNATIVE evaluations and one publication; together they may take FF_ALT_TIME_SHARE of
+    the time left."""
+    cost = n_alternatives * (constants.SEARCH_MAX_EVALUATIONS_ALTERNATIVE * max(evaluate_seconds, 0.0)
+                             + max(publish_seconds, 0.0))
+    return cost <= constants.FF_ALT_TIME_SHARE * max(remaining_seconds, 0.0), cost
+
+
 def run_allocation(evaluate: Callable[[float], Trial], c0: float, knee: float,
                    r_target: Callable[[list[Trial]], float], enough_time: Callable[[], bool],
                    first: Trial | None = None, baseline: float = 1.0, alternative: bool = False,
