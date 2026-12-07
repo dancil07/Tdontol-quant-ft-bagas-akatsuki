@@ -16,6 +16,12 @@ from tests.test_ff_collect import ready  # noqa: F401  (module-scoped fixture of
 
 CAPS = [None, 5.0]
 
+# The chunked and the full-logits loss sum the same float32 terms in a different order. Measured on the A40 pod's CPU path
+# (1, 2 and 4 intra-op threads, 4 parametrisations, kd and ce) the largest absolute difference is 4.77e-7, and the CI runner
+# gave 1.16e-7 and 1.53e-7 where the old 1e-7 failed. The tolerance is 3 x the largest measured difference, rounded up to 2e-6.
+# Still caught at this tolerance: the full-logits reference scaled by 1 + 1e-3, or its labels shifted by one position.
+LOSS_ABS_TOL = 2e-6
+
 
 @pytest.fixture(autouse=True)
 def small_data(monkeypatch):
@@ -132,8 +138,8 @@ def test_the_end_to_end_losses_and_gradients_equal_the_full_logits_path(ready, m
         hidden = chunked.hidden_states(student, ms, ids, mask.bool())
         kd_got, ce_got = e2e.step_losses(hidden, parts, ids, mask, labelled, every, with_kd=kind == "kd",
                                          model=student, softcap=chunked.softcap_of(student), back=back, weight=1.0)
-        assert float(kd_got) == pytest.approx(float(kd_ref.detach()), rel=1e-5, abs=1e-7)
-        assert float(ce_got) == pytest.approx(float(ce_ref.detach()), rel=1e-5, abs=1e-7)
+        assert float(kd_got) == pytest.approx(float(kd_ref.detach()), rel=1e-5, abs=LOSS_ABS_TOL)
+        assert float(ce_got) == pytest.approx(float(ce_ref.detach()), rel=1e-5, abs=LOSS_ABS_TOL)
         mine = grads(student)
         assert len(mine) == len(reference) and len(reference) > 5
         for a, b in zip(mine, reference):

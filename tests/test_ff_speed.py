@@ -20,6 +20,20 @@ def fresh_reading(monkeypatch):
     ablate.reset()
 
 
+@pytest.fixture(scope="module", autouse=True)
+def one_intra_op_thread():
+    """The held-mse comparisons below hold only while the CPU reductions run in one fixed order. With 2 or 4 intra-op threads the
+    sums change order, the discrete levels flip differently, and a trained block can end no better than it began. The module
+    fixtures (`ready`, `data`) are built before any test body, so the pin has to be module-wide to reach them. One thread for
+    this module, then the previous count is restored."""
+    before = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(before)
+
+
 def switch(monkeypatch, value):
     if value is None:
         monkeypatch.delenv("QT_ABLATE", raising=False)
