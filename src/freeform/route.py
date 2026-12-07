@@ -801,6 +801,7 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
     ladder = 0
     layer_seconds: float | None = budget / ms.n_layers      # round 1 is bounded per layer, steps stay the upper limit
     following = False
+    fill_fails, fill_pending = 0, False
     for n in range(1, constants.FF_ROUND_MAX + 1):
         log(f"qc.freeform: block-ap round {n} at c={c:.4g} for r {r_target:.4f} ({budget:.0f}s for the layers)")
         rnd = blockap.run_round(state, ms, data, c, alloc, steps, lr, log, layer_seconds=layer_seconds,
@@ -867,10 +868,21 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
             log(f"qc.aim: aim settled after round {n}: the proposal c={rounds.aimed_c(aim, e_target)[0]:.4g} is within "
                 f"{constants.FF_ROUND_MIN_STEP:.0%} of a c already run or not below the last round's c "
                 f"(r {points[-1][1]:.5f}, e_target {e_target:.5f})")
+        if fill_pending:        # the last round was a fill round: did it land at or under the target?
+            fill_pending = False
+            if not (math.isfinite(points[-1][1]) and points[-1][1] - 1.0 <= e_target):
+                fill_fails += 1
         follow, why = rounds.follow_up_c(aim, e_target, points)
         if follow is None:
-            log(f"qc.aim: rounds done after round {n}: {why}")
-            break
+            under = [c0 for c0, r0 in points if math.isfinite(r0) and r0 - 1.0 <= e_target]
+            if not under:
+                log(f"qc.aim: rounds done after round {n}: {why}")
+                break
+            step = 1 + constants.FF_FILL_STEP / (1 + fill_fails)
+            c = max(under) * step
+            fill_pending = True
+            log(f"qc.aim: fill round at c={c:.3e} step={step:.4f} after rounds converged ({clock.remaining():.0f}s left)")
+            continue
         c, step, f_use = follow
         log(f"qc.aim: round {n + 1} follow-up c={c:.4g} step={step:.4f} f_use={f_use:.4f} p={aim.p:.4f} e_target={e_target:.5f}")
 
