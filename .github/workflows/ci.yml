@@ -20,6 +20,9 @@ concurrency:
 env:
   GOD_URL: https://github.com/gradients-ai/G.O.D
   GOD_COMMIT: 32f23a9c9493dab017558538486b2e0b5a5849ae
+  # The 14 Dec staging validator (head of PR #1512) and the validator's main branch the plan names (rilis-1214 F9).
+  GOD_STAGING_COMMIT: ab5769830dd164747821a70fa6a3be3ca6a6c452
+  GOD_MAIN_COMMIT: ec5e414a7d715299ce3db991c02711948d04c88d
   IMAGE: quant-tourn-trainer:ci
   DECODER_RUN_IMAGE: quant-decoder-run:ci
   GOD_EXTRAS: organic,validator,chain,evaluation-remote
@@ -37,9 +40,24 @@ jobs:
       - name: Machine
         run: |
           nproc; free -m; df -h /
+      - name: Check out the staging validator source (public) for the structural tests
+        run: |
+          git init -q "$RUNNER_TEMP/G.O.D-staging"
+          git -C "$RUNNER_TEMP/G.O.D-staging" fetch -q --depth 1 "$GOD_URL" "$GOD_STAGING_COMMIT"
+          git -C "$RUNNER_TEMP/G.O.D-staging" checkout -q FETCH_HEAD
+          git -C "$RUNNER_TEMP/G.O.D-staging" log -1 --format='%H %s'
+      - name: The validator's structural tests run, none skipped
+        env:
+          QUANT_STAGING_VALIDATOR_DIR: ${{ runner.temp }}/G.O.D-staging
+        run: |
+          set -o pipefail
+          uv run pytest -q -rs tests/test_fixed_symmetric_formats.py 2>&1 | tee formats.log
+          if grep -qi "skipped" formats.log; then echo "validator tests were skipped"; exit 1; fi
       - name: Unit tests (informative, not a gate)
         id: pytest
         continue-on-error: true
+        env:
+          QUANT_STAGING_VALIDATOR_DIR: ${{ runner.temp }}/G.O.D-staging
         run: |
           set -o pipefail
           uv run pytest -q -rfE --durations=25 2>&1 | tee pytest.log
@@ -75,14 +93,21 @@ jobs:
     if: ${{ inputs.only == '' || inputs.only == 'lint' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        god: [staging, main]
     steps:
       - uses: actions/checkout@v4
         with:
           path: quant-tourn
-      - name: Check out the validator source (public) at the pinned commit
+      - name: Check out the validator source (public) at the ${{ matrix.god }} commit
         run: |
+          commit="$GOD_STAGING_COMMIT"
+          if [ "${{ matrix.god }}" = main ]; then commit="$GOD_MAIN_COMMIT"; fi
           git clone "$GOD_URL" G.O.D
-          git -C G.O.D checkout "$GOD_COMMIT"
+          git -C G.O.D checkout "$commit"
+          git -C G.O.D log -1 --format='%H %s'
       - uses: astral-sh/setup-uv@v5
       - name: Registration lint (the validator's lint_repo)
         working-directory: quant-tourn
@@ -121,9 +146,11 @@ jobs:
       - name: Environment for the task helpers
         working-directory: quant-tourn
         run: uv sync --frozen
-      - name: Make the two tiny tasks (freeform, fixed W2A16_ASYM_G64)
+      - name: Make the tiny tasks (freeform; freeform on the strict nats line; fixed, two symmetric and one asymmetric)
         working-directory: quant-tourn
-        run: PYTHONPATH=. uv run python ops/ci/make_tasks.py "$GITHUB_WORKSPACE/ci-out"
+        run: |
+          PYTHONPATH=. uv run python ops/ci/make_tasks.py "$GITHUB_WORKSPACE/ci-out" \
+            ff ff-strict fx-W2A16_SYM_G64 fx-W3A16_SYM_G128 fx-W2A16_ASYM_G64
       - name: What the submission believes its CPU count is under --cpus 2
         run: |
           docker run --rm --network none --cpus 2 --memory 6g --entrypoint python "$IMAGE" -c "
@@ -135,21 +162,52 @@ jobs:
           "
       - name: Freeform task in the image (no network, /cache ro, --cpus 2 --memory 6g)
         working-directory: quant-tourn
-        run: python3 ops/ci/run_task.py "$IMAGE" "$GITHUB_WORKSPACE/ci-out/ff" 2>&1 | tee "$GITHUB_WORKSPACE/ff.log"
-      - name: Fixed task in the image
+        run: |
+          set -o pipefail
+          python3 ops/ci/run_task.py "$IMAGE" "$GITHUB_WORKSPACE/ci-out/ff" 2>&1 | tee "$GITHUB_WORKSPACE/ff.log"
+      - name: Freeform task on the strict nats line in the image
         if: always()
         working-directory: quant-tourn
-        run: python3 ops/ci/run_task.py "$IMAGE" "$GITHUB_WORKSPACE/ci-out/fx" 2>&1 | tee "$GITHUB_WORKSPACE/fx.log"
+        run: |
+          set -o pipefail
+          python3 ops/ci/run_task.py "$IMAGE" "$GITHUB_WORKSPACE/ci-out/ff-strict" 2>&1 | tee "$GITHUB_WORKSPACE/ff-strict.log"
+      - name: Fixed tasks in the image (W2A16_SYM_G64, W3A16_SYM_G128, W2A16_ASYM_G64)
+        if: always()
+        working-directory: quant-tourn
+        run: |
+          set -o pipefail
+          for f in W2A16_SYM_G64 W3A16_SYM_G128 W2A16_ASYM_G64; do
+            python3 ops/ci/run_task.py "$IMAGE" "$GITHUB_WORKSPACE/ci-out/fx-$f" 2>&1 | tee "$GITHUB_WORKSPACE/fx-$f.log"
+          done
       - name: Lines about resources in the workers' logs
         if: always()
         run: |
-          grep -n "^resources:\|resources:" ff.log fx.log || echo "no 'resources:' line in either log"
+          grep -n "resources:" ff.log ff-strict.log fx-*.log || echo "no 'resources:' line in the logs"
       - name: Verify the outputs with the submission's verify_output
         if: always()
         working-directory: quant-tourn
         run: |
           sudo chmod -R a+rX "$GITHUB_WORKSPACE/ci-out"
           PYTHONPATH=. uv run python ops/ci/verify_outputs.py "$GITHUB_WORKSPACE/ci-out"
+      - name: No line that makes a run invalid in any worker log
+        if: always()
+        run: python3 quant-tourn/ops/ci/check_runs.py markers ff.log ff-strict.log fx-*.log
+      - name: The symmetric runs publish a trained candidate when the asymmetric run on the same model and seed does
+        if: always()
+        run: python3 quant-tourn/ops/ci/check_runs.py trained --asym fx-W2A16_ASYM_G64.log fx-W2A16_SYM_G64.log fx-W3A16_SYM_G128.log
+      - name: The strict run prints e_target as the formula of the nats line gives it
+        if: always()
+        run: python3 quant-tourn/ops/ci/check_runs.py e-target ff-strict.log "$GITHUB_WORKSPACE/ci-out/ff-strict"
+      - name: Fixed outputs, the validator's structural check and the comparison decode
+        if: always()
+        working-directory: quant-tourn
+        run: |
+          git init -q "$RUNNER_TEMP/G.O.D-staging"
+          git -C "$RUNNER_TEMP/G.O.D-staging" fetch -q --depth 1 "$GOD_URL" "$GOD_STAGING_COMMIT"
+          git -C "$RUNNER_TEMP/G.O.D-staging" checkout -q FETCH_HEAD
+          PYTHONPATH=. uv run python ops/ci/check_fixed.py "$RUNNER_TEMP/G.O.D-staging" \
+            "$GITHUB_WORKSPACE/ci-out/fx-W2A16_SYM_G64" "$GITHUB_WORKSPACE/ci-out/fx-W3A16_SYM_G128" \
+            "$GITHUB_WORKSPACE/ci-out/fx-W2A16_ASYM_G64"
       - name: Build the validator's decoder run image
         if: always()
         run: docker build -f G.O.D/ops/docker/quant-decoder-run.dockerfile -t "$DECODER_RUN_IMAGE" G.O.D
