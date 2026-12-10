@@ -2,8 +2,12 @@
 task with the memorised regime forced, an error in the insurance round, an error or an out-of-memory error in a latent
 step, the ablation, a regime that is not memorised and a clock too short for the stage.
 
-The mini model's gptq trials land under r = 1, so they give no aim fit; the armed runs add a usable one (e_s = 0.01,
-p = 1) where the real fit has none. Everything else is the worker's own path."""
+The mini model's gptq trials land under r = 1, so they give no aim fit; the armed runs add a usable one where the real
+fit has none: e_s = 0.06 at the winner's c and p = 1, so the c law steps a little past the winner (1.18 times its c, the
+insurance round 1.075 times). The gptq search moves c by at most 1.1 a step (SEARCH_MAX_FACTOR, 3 in a run): at its usual
+steps the search ends where every linear row of this model is at the step ceiling, a coarser c no longer gives fewer
+bytes and no later candidate could be published; below that, the latent candidate at the coarser c is the smallest one.
+Everything else is the worker's own path."""
 import subprocess
 import sys
 
@@ -39,14 +43,15 @@ def run(tmp_path, monkeypatch, capsys, hours="0.5", memorised=True, aim=True, ab
     monkeypatch.setattr(probes, "regime", lambda *a, **k: probes.Regime(rho, rho, memorised))
     monkeypatch.setattr(probes, "template_probe", lambda *a, **k: probes.TemplateProbe(0.0, 0.0, 1.0, 0.0, False))
     for name, value in (("FF_BLOCKAP_MAX_STEPS", 40), ("FF_BLOCKAP_LR_PROBE_STEPS", 8), ("FF_ROUND_MAX", 2),
-                        ("LKD_MAX_ROUNDS", 2), ("LKD_MAX_EPOCHS", 1), ("LKD_ROWS", 64), ("KD_TOKENS_PER_STEP", 256)):
+                        ("LKD_MAX_ROUNDS", 2), ("LKD_MAX_EPOCHS", 1), ("LKD_ROWS", 64), ("KD_TOKENS_PER_STEP", 256),
+                        ("SEARCH_MAX_FACTOR", 1.1)):
         monkeypatch.setattr(constants, name, value)
     if aim:
         real = rounds.aim_or_reason
 
         def usable(points, c_s, r_s):
             got = real(points, c_s, r_s)
-            return got if got[0] is not None else (rounds.Aim(c_s, 0.01, 1.0), "")
+            return got if got[0] is not None else (rounds.Aim(c_s, 0.06, 1.0), "")
         monkeypatch.setattr(rounds, "aim_or_reason", usable)
     held = {}
     real_rounds = latentkd.run_latent_rounds
@@ -76,6 +81,12 @@ def restored(st):
     assert all(type(m) is torch.nn.Linear for name, m in st.student.named_modules() if name.endswith("_proj"))
 
 
+def trail(text: str) -> str:
+    """The lines a failed publication check needs: the latent rounds, the candidates and every publication outcome."""
+    keys = ("lkd", "published", "qc: final", "qc.freeform: gptq c=", "qc.freeform: blockap c=", "block-ap round")
+    return "\n".join(line for line in text.splitlines() if any(k in line for k in keys))
+
+
 def published_lkd(text: str) -> bool:
     """A latent candidate was measured and the publication right after it went out."""
     lines = text.splitlines()
@@ -98,7 +109,7 @@ def test_an_armed_stage_runs_one_insurance_round_then_latent_rounds_and_publishe
         assert f"lkd round {n} budget " in text and f"lkd round {n}: c=" in text and f"lkd round {n} done: r_pre=" in text
     assert "lkd: rounds done after round 2: 2 rounds, the most a stage runs; " in text and "s unused" in text
     assert text.index("lkd: armed") < text.index("block-ap round 1 at") < text.index("lkd round 1 budget")
-    assert published_lkd(text)
+    assert published_lkd(text), trail(text)
     restored(st)
     valid(out_dir, tmp_path)
 
@@ -110,7 +121,8 @@ def test_an_error_in_the_insurance_round_leaves_the_latent_rounds_to_run_and_pub
     text, out_dir, st = run(tmp_path, monkeypatch, capsys)
     assert "lkd: armed" in text and "block-ap failed (insurance):\nTraceback" in text
     assert "RuntimeError: injected into the insurance round" in text
-    assert "lkd round 1 done: r_pre=" in text and published_lkd(text) and "lkd failed" not in text
+    assert "lkd round 1 done: r_pre=" in text and "lkd failed" not in text
+    assert published_lkd(text), trail(text)
     restored(st)
     valid(out_dir, tmp_path)
 
