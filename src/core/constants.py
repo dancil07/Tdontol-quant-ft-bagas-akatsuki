@@ -509,6 +509,75 @@ KD_FIRST_SHARE = 0.45
 # Most scale distillation rounds: our own choice; the log shows two rounds in 2.25 hours
 KD_MAX_ROUNDS = 3
 
+# Latent distillation (lkd): after one block-AP round, the levels of the block linears are trained end to end on their
+# frozen grid against the teacher, distillation only. Our own choices, fixed with the stage's plan before any run; each
+# names the log it is read against.
+# Labelled train rows the teacher teaches: a public tournament log (7 Dec 2026, second place) trains on 40000 rows
+LKD_ROWS = 40000
+
+# Most passes over those rows in one round: our own choice; the same public log plans 3884 steps on its 40000 rows
+LKD_MAX_EPOCHS = 12
+
+# Share of the remaining time the first round takes: the same as KD_FIRST_SHARE (log first round 2369 s of about 5460 s
+# left)
+LKD_FIRST_SHARE = 0.45
+
+# Prior recovery f a round expects, its weight against the measured ones, and the cap of the blend: our own choice;
+# log of our 7 Dec 2026 run: block-AP recovered 0.25 to 0.27
+LKD_F0 = 0.50
+LKD_W0 = 0.5
+LKD_F_MAX = 0.88
+
+# Largest excess r - 1 of a round's source (its quantisation before training): our own choice; the public log of
+# 7 Dec 2026 (second place) trains from a source at r 1.0760
+LKD_SOURCE_E_MAX = 0.12
+
+# An earlier snapshot replaces the final state only when its priced ratio is lower by more than this: our own choice,
+# a little over twice the standard error of r in the log of our 7 Dec 2026 run (0.00174)
+LKD_SNAPSHOT_EDGE = 0.004
+
+# Block-AP rounds run before the latent rounds, as insurance: our own choice; log of our 7 Dec 2026 run: its block-AP
+# rounds landed at 308.0 and 311.1 MB
+LKD_BLOCKAP_ROUNDS = 1
+
+# Extra gap between the calibration ratio and the evaluator's, taken off the target excess: zero until the log of
+# the GPU runs measures it
+LKD_EVAL_GAP_EXTRA = 0.0
+
+# Step law of the latents: the peak rate of a round of N steps is LKD_WALK / sqrt(0.375 N), so the random walk that
+# gradient noise drives stays near LKD_WALK levels at any N: our own choice; log of the public 7 Dec 2026 run
+# (second place) plans 3884 steps, where a fixed rate of 0.01 walks about 0.38 level
+LKD_WALK = 0.05
+
+# Bounds of that rate: our own choice; at 0.01 a round of 3400 steps (the size of the public log above) walks about 0.36
+# level, the most we allow
+LKD_LR_MIN = 0.0005
+LKD_LR_MAX = 0.01
+
+# Fewest seconds left for the stage to arm: our own choice; log of our 7 Dec 2026 run left 2017 s of its 2700 s unused
+LKD_MIN_SECONDS = 600.0
+
+# Fewest seconds left for a round after a round the epoch cap ended early: our own choice, half of LKD_MIN_SECONDS
+# (log of the same run)
+LKD_NEXT_MIN_SECONDS = 300.0
+
+# Most latent rounds: the same as FF_ROUND_MAX (log of run A stops after `block-ap round 6`)
+LKD_MAX_ROUNDS = 6
+
+# Smallest step of a round's c over the gptq winner's: the same as FF_AIM_G_MIN (source: log run 5 Dec 2026)
+LKD_G_MIN = 1.075
+
+# A round's c stays above this many times the c of a round that landed at or under the target: our own choice; log of
+# our 7 Dec 2026 run: two block-AP rounds 0.06 % apart in c landed apart by noise alone
+LKD_UNDER_FACTOR = 1.02
+
+# Memory gate of the stage: bytes a trained latent holds (the float32 latent, its gradient, Adam's two moments: paper
+# Adam, arXiv 1412.6980), the slack beside the teacher, and the share of the free GPU memory the total may take: our
+# own choice; log `peak memory 59.6 GiB` on an 80 GB card
+LKD_BYTES_PER_LATENT = 16
+LKD_MEMORY_SLACK_BYTES = 4 * 2 ** 30
+LKD_MEMORY_FRACTION = 0.80
+
 # Share of the remaining time the template fit may take: log `template fit merged into the weights (811s, ...)` on a
 # budget of 8100 s is a tenth
 TPLFIT_TIME_SHARE = 0.1
