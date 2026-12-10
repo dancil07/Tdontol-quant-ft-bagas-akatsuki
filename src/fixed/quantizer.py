@@ -27,39 +27,54 @@ def _check_groups(in_features: int, group_size: int) -> None:
 
 
 @torch.no_grad()
-def init_grid(weight: torch.Tensor, bits: int, group_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+def init_grid(weight: torch.Tensor, bits: int, group_size: int, symmetric: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     """Per (row, group) scale and zero point from the search over constants.FLOOR_CLIP_GRID, the same grid as
     floor.quantise_linear picks (float32 arithmetic, scale rounded to BF16, squared error summed in float64, a later
-    ratio wins only when its error is strictly smaller, the first ratio always seeds).
+    ratio wins only when its error is strictly smaller, the first ratio always seeds); symmetric picks the same
+    branch floor.quantise_linear does (fixed zero point z0 = 2**(bits-1), scale widened to cover both sides
+    through it: scale = ratio * max(-wmin/z0, wmax/(qmax-z0))).
 
-    Returns (scale float32 [out, groups], exactly representable in BF16; zero_point int64 [out, groups]).
+    Returns (scale float32 [out, groups], exactly representable in BF16; zero_point int64 [out, groups], the
+    constant z0 in every entry when symmetric).
     """
     out, n = weight.shape
     _check_groups(n, group_size)
     groups = n // group_size
     qmax = float(2 ** bits - 1)
+    z0 = float(2 ** (bits - 1))
     w = weight.detach().to(torch.float32).reshape(out, groups, group_size)
     wmin = torch.clamp(w.amin(dim=-1), max=0.0)
     wmax = torch.clamp(w.amax(dim=-1), min=0.0)
 
     best_err = torch.full((out, groups), float("inf"), dtype=torch.float64, device=w.device)
     best_scale = torch.zeros((out, groups), dtype=torch.float32, device=w.device)
-    best_zp = torch.zeros((out, groups), dtype=torch.int64, device=w.device)
+    best_zp = torch.full((out, groups), z0, dtype=torch.int64, device=w.device) if symmetric \
+        else torch.zeros((out, groups), dtype=torch.int64, device=w.device)
     for i, ratio in enumerate(constants.FLOOR_CLIP_GRID):
-        lo, hi = ratio * wmin, ratio * wmax
-        scale = ((hi - lo) / qmax).to(torch.bfloat16).to(torch.float32)
+        if symmetric:
+            scale_raw = ratio * torch.maximum(-wmin / z0, wmax / (qmax - z0))
+        else:
+            lo, hi = ratio * wmin, ratio * wmax
+            scale_raw = (hi - lo) / qmax
+        scale = scale_raw.to(torch.bfloat16).to(torch.float32)
         bad = ~(torch.isfinite(scale) & (scale > 0))
         scale = torch.where(bad, torch.full_like(scale, constants.SCALE_FLOOR), scale)
-        zp = torch.clamp(torch.round(-lo / scale), 0.0, qmax)
-        u = torch.clamp(torch.round(w / scale[..., None]) + zp[..., None], 0.0, qmax)
-        err = ((w - (u - zp[..., None]) * scale[..., None]) ** 2).sum(dim=-1, dtype=torch.float64)
+        if symmetric:
+            u = torch.clamp(torch.round(w / scale[..., None]) + z0, 0.0, qmax)
+            err = ((w - (u - z0) * scale[..., None]) ** 2).sum(dim=-1, dtype=torch.float64)
+        else:
+            lo = ratio * wmin
+            zp = torch.clamp(torch.round(-lo / scale), 0.0, qmax)
+            u = torch.clamp(torch.round(w / scale[..., None]) + zp[..., None], 0.0, qmax)
+            err = ((w - (u - zp[..., None]) * scale[..., None]) ** 2).sum(dim=-1, dtype=torch.float64)
         err = torch.where(torch.isnan(err), torch.full_like(err, float("inf")), err)
         better = err < best_err
         if i == 0:
             better[:] = True
         best_err = torch.where(better, err, best_err)
         best_scale = torch.where(better, scale, best_scale)
-        best_zp = torch.where(better, zp.to(torch.int64), best_zp)
+        if not symmetric:
+            best_zp = torch.where(better, zp.to(torch.int64), best_zp)
     return best_scale, best_zp
 
 
@@ -68,17 +83,24 @@ class QuantLinear(torch.nn.Module):
     zero point, straight-through rounding)."""
 
     def __init__(self, weight: torch.Tensor, bias: torch.Tensor | None, bits: int, group_size: int,
-                 scale: torch.Tensor, zero_point: torch.Tensor):
+                 scale: torch.Tensor, zero_point: torch.Tensor, symmetric: bool = False):
         super().__init__()
         self.out_features, self.in_features = weight.shape
         _check_groups(self.in_features, group_size)
         self.bits = bits
         self.group_size = group_size
+        self.symmetric = symmetric
         self.mode = "latent"
         self.qmax = float(2 ** bits - 1)
         self.latent = torch.nn.Parameter(weight.detach().to(torch.float32).clone())
         self.scale = torch.nn.Parameter(scale.detach().to(torch.float32).clone())
-        self.zero_point = torch.nn.Parameter(zero_point.detach().to(torch.float32).clone())
+        if symmetric:
+            # Fixed at 2**(bits-1), never searched or trained: a symmetric checkpoint has no tensor to carry a
+            # different offset, so this must never be anything else (checkpoint.read_back_problem rejects it
+            # otherwise). A plain buffer, not a Parameter: nothing here asks AdamW to move it.
+            self.register_buffer("zero_point", zero_point.detach().to(torch.float32).clone())
+        else:
+            self.zero_point = torch.nn.Parameter(zero_point.detach().to(torch.float32).clone())
         self.register_buffer("codes", None)
         self.on_weight_grad: Callable[[torch.Tensor], None] | None = None
         self.residual: torch.Tensor | None = None  # int16 [out, in] on the CPU, only after freeze(keep_residual=True)
@@ -200,10 +222,10 @@ def _frozen_weight(ctx, dtype: torch.dtype) -> torch.Tensor:
     return ((ctx.codes.to(torch.float32) - z_g) * s_g).to(torch.bfloat16).to(dtype)
 
 
-def frozen_from_floor(linear: torch.nn.Linear, bits: int, group_size: int) -> QuantLinear:
+def frozen_from_floor(linear: torch.nn.Linear, bits: int, group_size: int, symmetric: bool = False) -> QuantLinear:
     """init_grid on the weight of an nn.Linear, then freeze."""
-    scale, zp = init_grid(linear.weight, bits, group_size)
-    q = QuantLinear(linear.weight, linear.bias, bits, group_size, scale, zp)
+    scale, zp = init_grid(linear.weight, bits, group_size, symmetric)
+    q = QuantLinear(linear.weight, linear.bias, bits, group_size, scale, zp, symmetric)
     q.freeze(None)
     return q
 

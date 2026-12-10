@@ -25,18 +25,27 @@ def _bf16_floats(bits: np.ndarray) -> np.ndarray:
 _now = time.perf_counter  # the timer of the probe and the timing line; tests replace it
 
 
-def quantise_linear(w_bits: np.ndarray, bits: int, group_size: int,
+def quantise_linear(w_bits: np.ndarray, bits: int, group_size: int, symmetric: bool = False,
                     grid: tuple[float, ...] | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Quantise one weight matrix (BF16 bits, [out, in]) to asymmetric codes per (row, group).
+    """Quantise one weight matrix (BF16 bits, [out, in]) to codes per (row, group).
 
     Returns (u_codes uint8 [out, in], scale_bits uint16 [out, groups], u_zp uint8 [out, groups]). For each group
     the clip ratio of grid (default constants.FLOOR_CLIP_GRID) with the smallest squared error wins. All arithmetic is float32
     with the scale already rounded to BF16; the squared error per ratio is summed in float64.
+
+    Asymmetric (symmetric=False): the zero point zp is free, chosen per group to centre the clipped range
+    [c*wmin, c*wmax]; u_zp is that search result, written to the checkpoint.
+
+    Symmetric (symmetric=True): the zero point is fixed at z0 = 2**(bits-1) for every (row, group), never
+    searched and never written to the checkpoint (the validator's decode assumes it: w = (u - z0) * scale). The
+    scale instead widens to cover both sides of the clipped range through the fixed point: scale = c *
+    max(-wmin/z0, wmax/(qmax-z0)). u_zp is returned as the constant z0 so callers have one shape for both cases.
     """
     grid = constants.FLOOR_CLIP_GRID if grid is None else grid
     out, n = w_bits.shape
     groups = n // group_size
     qmax = np.float32(2 ** bits - 1)
+    z0 = np.float32(2 ** (bits - 1))
     w = _bf16_floats(np.ascontiguousarray(w_bits, dtype=np.uint16)).reshape(out, groups, group_size)
     wmin = np.minimum(w.min(axis=-1), np.float32(0))
     wmax = np.maximum(w.max(axis=-1), np.float32(0))
@@ -44,19 +53,29 @@ def quantise_linear(w_bits: np.ndarray, bits: int, group_size: int,
     best_err = np.full((out, groups), np.inf, dtype=np.float64)
     best_u = np.zeros((out, groups, group_size), dtype=np.uint8)
     best_scale = np.zeros((out, groups), dtype=np.uint16)
-    best_zp = np.zeros((out, groups), dtype=np.uint8)
+    best_zp = np.full((out, groups), z0, dtype=np.uint8) if symmetric else np.zeros((out, groups), dtype=np.uint8)
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         for ratio in grid:  # one ratio at a time: memory does not grow with the grid
             c = np.float32(ratio)
-            lo, hi = c * wmin, c * wmax
-            scale_bits = stio.to_bf16_bits((hi - lo) / qmax, "F32")
+            if symmetric:
+                scale_raw = c * np.maximum(-wmin / z0, wmax / (qmax - z0))
+            else:
+                lo, hi = c * wmin, c * wmax
+                scale_raw = (hi - lo) / qmax
+            scale_bits = stio.to_bf16_bits(scale_raw, "F32")
             scale = _bf16_floats(scale_bits)
             bad = ~(np.isfinite(scale) & (scale > 0))
             scale_bits = np.where(bad, _SCALE_FLOOR_BITS, scale_bits)
             scale = np.where(bad, _SCALE_FLOOR, scale)
-            zp = np.clip(np.rint(-lo / scale), 0, qmax)
-            u = np.clip(np.rint(w / scale[..., None]) + zp[..., None], 0, qmax)
-            err = ((w - (u - zp[..., None]) * scale[..., None]) ** 2).sum(axis=-1, dtype=np.float64)
+            if symmetric:
+                zp = None  # fixed at z0; best_zp is seeded once and never revisited
+                u = np.clip(np.rint(w / scale[..., None]) + z0, 0, qmax)
+                err = ((w - (u - z0) * scale[..., None]) ** 2).sum(axis=-1, dtype=np.float64)
+            else:
+                lo = c * wmin
+                zp = np.clip(np.rint(-lo / scale), 0, qmax)
+                u = np.clip(np.rint(w / scale[..., None]) + zp[..., None], 0, qmax)
+                err = ((w - (u - zp[..., None]) * scale[..., None]) ** 2).sum(axis=-1, dtype=np.float64)
             err = np.where(np.isnan(err), np.inf, err)
             better = err < best_err
             if ratio == grid[0]:
@@ -64,7 +83,8 @@ def quantise_linear(w_bits: np.ndarray, bits: int, group_size: int,
             best_err = np.where(better, err, best_err)
             best_u = np.where(better[..., None], u.astype(np.uint8), best_u)
             best_scale = np.where(better, scale_bits, best_scale)
-            best_zp = np.where(better, zp.astype(np.uint8), best_zp)
+            if not symmetric:
+                best_zp = np.where(better, zp.astype(np.uint8), best_zp)
     return best_u.reshape(out, n), best_scale, best_zp
 
 
@@ -95,7 +115,7 @@ def choose_grid(ms: ModelSpec, spec: QuantSpec, workers: int) -> tuple[float, ..
     elements = sum(b.size for b in batch)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         start = _now()
-        list(pool.map(lambda bits: quantise_linear(bits, spec.weight_bits, spec.group_size, full), batch))
+        list(pool.map(lambda bits: quantise_linear(bits, spec.weight_bits, spec.group_size, spec.symmetric, full), batch))
         seconds = max(_now() - start, 1e-9)
     total = sum(x.out_features * x.in_features for x in ms.linears)
     projected = total / (elements / seconds)
@@ -109,10 +129,14 @@ def choose_grid(ms: ModelSpec, spec: QuantSpec, workers: int) -> tuple[float, ..
 
 
 def write_floor(ms: ModelSpec, spec: QuantSpec, weights_tmp: Path, workers: int,
-                grid: tuple[float, ...] | None = None, timing: dict | None = None) -> dict:
+                grid: tuple[float, ...] | None = None, timing: dict | None = None,
+                captured: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None) -> dict:
     """Write the floor checkpoint to weights_tmp and return the output config (input config plus
     quantization_config). ms.config is not changed. grid is the clip grid (default the full one); when timing is a
-    dict, timing["quantise"] receives the wall seconds spent quantising, summed over the linears."""
+    dict, timing["quantise"] receives the wall seconds spent quantising, summed over the linears. When captured is
+    a dict, captured[lin.name] receives the (u_codes, scale_bits, u_zp) quantise_linear produced for that linear,
+    for a caller that wants to check the written file against it (publish_floor's decode guard) without
+    re-quantising."""
     files = tensor_files(ms)
     dtypes = {t.name: t.dtype for t in ms.tensors}
     pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
@@ -124,13 +148,16 @@ def write_floor(ms: ModelSpec, spec: QuantSpec, weights_tmp: Path, workers: int,
 
         def one(span):
             bits = stio.to_bf16_bits(np.asarray(weight[span[0]:span[1]]), dtypes[lin.name])
-            return quantise_linear(bits, spec.weight_bits, spec.group_size, grid)
+            return quantise_linear(bits, spec.weight_bits, spec.group_size, spec.symmetric, grid)
 
         started = _now()
         parts = list(pool.map(one, spans)) if pool else [one(s) for s in spans]
         if timing is not None:
             timing["quantise"] = timing.get("quantise", 0.0) + (_now() - started)
-        return tuple(np.concatenate([p[i] for p in parts]) for i in range(3))
+        result = tuple(np.concatenate([p[i] for p in parts]) for i in range(3))
+        if captured is not None:
+            captured[lin.name] = result
+        return result
 
     def others(t):
         return stio.to_bf16_bits(np.asarray(stio.open_tensor(files[t.name], t.name)), t.dtype)
@@ -145,19 +172,66 @@ def write_floor(ms: ModelSpec, spec: QuantSpec, weights_tmp: Path, workers: int,
     return config
 
 
+def decode_mismatch(path: Path, ms: ModelSpec, spec: QuantSpec,
+                    quantised: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]) -> str | None:
+    """None when every linear's codes, decoded from the written file exactly as the validator's evaluator would
+    (fixed offset 2**(bits-1) when spec.symmetric, never reading a weight_zero_point tensor; the written
+    weight_zero_point otherwise), reproduce the weight quantise_linear itself intended for that linear;
+    otherwise the first mismatch, as a string. Never raises; the caller decides whether that is fatal.
+
+    export.self_check only checks tensor names, dtypes, shapes and that the scale is positive and finite: it
+    passed a symmetric checkpoint whose codes were built with a free (asymmetric) zero point never written to
+    the file, because every one of those checks still held. This is the guard that actually decodes.
+    """
+    bits = spec.weight_bits
+    z0 = np.float32(2 ** (bits - 1))
+    try:
+        for lin in ms.linears:
+            if lin.name not in quantised:
+                continue
+            prefix = lin.name[: -len(".weight")]
+            u, scale_bits, zp = quantised[lin.name]
+            groups = lin.in_features // spec.group_size
+            words = np.asarray(stio.open_tensor(path, f"{prefix}.weight_packed"))
+            u_file = export.unpack_codes(words, bits, lin.in_features)
+            scale_file = np.asarray(stio.open_tensor(path, f"{prefix}.weight_scale"))
+            if spec.symmetric:
+                z_file = z0  # the validator's decode never reads a tensor for a symmetric format
+            else:
+                zwords = np.asarray(stio.open_tensor(path, f"{prefix}.weight_zero_point"))
+                z_file = export.unpack_zero_points(zwords, bits, lin.out_features).astype(np.float32)[..., None]
+            scale_f = _bf16_floats(scale_file)[..., None]
+            w_decoded = (u_file.reshape(lin.out_features, groups, spec.group_size).astype(np.float32) - z_file) * scale_f
+            # z_own is whatever quantised actually carries (not re-pinned to z0 here): a symmetric zp that drifted
+            # away from z0 upstream must show up as a mismatch against z_file's fixed offset, not be hidden by
+            # assuming the correct answer on both sides.
+            z_own = zp.astype(np.float32)[..., None]
+            w_intended = (u.reshape(lin.out_features, groups, spec.group_size).astype(np.float32) - z_own) \
+                * _bf16_floats(scale_bits)[..., None]
+            if not np.array_equal(u_file, u):
+                return f"{prefix}: packed codes decoded from the file differ from the quantiser's own codes"
+            if not np.array_equal(w_decoded, w_intended):
+                return f"{prefix}: the validator's decode of the written file differs from the weight the quantiser intended"
+        return None
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+
+
 def publish_floor(task, ms: ModelSpec, publisher) -> None:
     """Write the floor checkpoint into the scratch directory, check it, and publish it. Raises RuntimeError with
-    the reason when the self-check fails. No torch."""
+    the reason when the self-check or the decode guard fails (the floor is not published: export.self_check
+    alone cannot see a wrong zero-point offset, see decode_mismatch). No torch."""
     task.scratch_dir.mkdir(parents=True, exist_ok=True)
     weights_tmp = task.scratch_dir / "floor-model.safetensors"
     weights_tmp.unlink(missing_ok=True)
     workers = usable_cpus()
     grid = choose_grid(ms, task.spec, workers)
     timing: dict = {}
+    captured: dict = {}
     started = _now()
-    config = write_floor(ms, task.spec, weights_tmp, workers, grid, timing)
+    config = write_floor(ms, task.spec, weights_tmp, workers, grid, timing, captured)
     written = _now()
-    reason = export.self_check(weights_tmp, ms, task.spec)
+    reason = export.self_check(weights_tmp, ms, task.spec) or decode_mismatch(weights_tmp, ms, task.spec, captured)
     checked = _now()
     if reason:
         raise RuntimeError(f"fixed floor failed its self-check: {reason}")
