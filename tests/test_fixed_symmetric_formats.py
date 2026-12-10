@@ -3,14 +3,16 @@
 
 1. A reference decoder written HERE from the validator's packed_layout docstring (never importing
    src.fixed.export.unpack_codes/unpack_zero_points, the code under test) must reproduce, bit for bit, the
-   weight the quantiser itself intended for every exported Linear, tied or untied head.
+   weight the quantiser itself intended for every exported Linear, tied or untied head, and, rounded to BF16, the
+   weight the module computes with (QuantLinear.quantised_weight).
 2. The validator's own structural gate (check_fixed_submission, TensorSet, expected_fixed_tensor_set), imported
    read-only from the staging G.O.D worktree, must accept our export, and must reject a symmetric submission
    that carries weight_zero_point ("extra") and an asymmetric one that lacks it ("missing").
 
-QUANT_STAGING_VALIDATOR_DIR overrides the default staging worktree path. The validator import needs
-huggingface_hub (not a dependency of this repo: only quant_structure.py's unused fetch_* functions import it at
-module load) and pydantic (already a project dependency) -- the one-off CPU `uv` run adds
+QUANT_STAGING_VALIDATOR_DIR names a G.O.D checkout at ab576983 (the head of PR #1512, which the 14 Dec staging
+validator runs; CI checks it out and sets the variable). Without it the validator tests skip and say why. The
+validator import needs huggingface_hub (not a dependency of this repo: only quant_structure.py's unused fetch_*
+functions import it at module load) and pydantic (already a project dependency) -- a CPU run outside the image adds
 `--with huggingface-hub==1.33.0` (the version requirements/trainer.lock pins); this file never calls it over the
 network.
 """
@@ -31,8 +33,7 @@ from src.core.modelspec import read_modelspec
 from src.fixed import checkpoint
 from tests.synth_hf import make_hf_model_dir
 
-STAGING_GOD = Path(os.environ.get("QUANT_STAGING_VALIDATOR_DIR",
-                                  str(Path.home() / "Desktop/yoman/wt/GOD-staging-1214")))
+STAGING_GOD_ENV = "QUANT_STAGING_VALIDATOR_DIR"
 
 # (weight_bits, group_size, symmetric) for the six QuantFormat in LAUNCH_QUANT_FORMATS
 # (core/models/quant_models.py @ab576983): W3A16_ASYM_G128, W3A16_SYM_G128, W2A16_ASYM_G128, W2A16_ASYM_G64,
@@ -42,21 +43,26 @@ LAUNCH_FORMATS = (
 
 
 def _validator_quant_structure():
-    """validator/evaluation/quant_structure.py loaded from the staging worktree, read-only (never written to,
-    never pushed anywhere). Skips rather than fails when the worktree or huggingface_hub is unavailable."""
-    module_path = STAGING_GOD / "validator" / "evaluation" / "quant_structure.py"
+    """validator/evaluation/quant_structure.py loaded from the checkout QUANT_STAGING_VALIDATOR_DIR names, read-only
+    (never written to, never pushed anywhere). Skips, saying why, when the variable is unset, names no checkout, or
+    huggingface_hub is unavailable."""
+    root = os.environ.get(STAGING_GOD_ENV)
+    if not root:
+        pytest.skip(f"{STAGING_GOD_ENV} is not set: it names a G.O.D checkout at ab576983 for the validator's own "
+                    f"structural check")
+    module_path = Path(root) / "validator" / "evaluation" / "quant_structure.py"
     if not module_path.is_file():
-        pytest.skip(f"no staging G.O.D worktree at {STAGING_GOD}")
-    inserted = str(STAGING_GOD) not in sys.path
+        pytest.skip(f"{STAGING_GOD_ENV}={root} holds no validator/evaluation/quant_structure.py")
+    inserted = root not in sys.path
     if inserted:
-        sys.path.insert(0, str(STAGING_GOD))
+        sys.path.insert(0, root)
     try:
         from validator.evaluation import quant_structure
     except ImportError as e:
         pytest.skip(f"validator.evaluation.quant_structure not importable: {e}")
     finally:
         if inserted:
-            sys.path.remove(str(STAGING_GOD))
+            sys.path.remove(root)
     return quant_structure
 
 
@@ -134,6 +140,9 @@ def test_reference_decode_matches_quantiser_intent(tmp_path, bits, group, symmet
 
         assert np.array_equal(u_file, u_own), f"{prefix}: codes decoded from the file differ from the quantiser's own codes"
         assert np.array_equal(decoded, intended), f"{prefix}: reference decode differs from the quantiser's intended weight"
+        computed = quant[lin.name].quantised_weight().detach().to(torch.bfloat16)
+        assert torch.equal(torch.from_numpy(decoded.reshape(lin.out_features, lin.in_features)).to(torch.bfloat16),
+                           computed), f"{prefix}: reference decode differs from the weight the module computes with"
         if symmetric:
             assert np.array_equal(zp_own, np.full_like(zp_own, 2 ** (bits - 1)))
 
