@@ -12,21 +12,28 @@ The tasks, by name:
   fx-<FORMAT>    fixed, one of the six launch formats (FORMATS below), 2400 train rows so that block-AP runs, on the
                  memorised model of ff-strict with coin_rows as calibration (memorised_task): every format starts from
                  the same model, rows and seed, and a trained candidate can beat the floor
+  ff-mem         freeform on a 4-layer model trained by memorise(), the memorised regime in which the latent
+                 distillation stage can arm; 1200 train rows: coin_rows and instruct_rows(1010), shuffled; calibration
+                 rows: coin_rows, each with one more token at its end (its last token again, label -100), so that
+                 the coin rows stay in the train split (prepare drops a train row with the tokens of a calibration
+                 row); the ratio target of the tests on the calibration reference loss; 20 minutes (mem_task)
 
 Run from the repository root:  PYTHONPATH=. uv run python ops/ci/make_tasks.py <out_dir> [name ...]
 With no name: ff and fx.
 """
 import json
 import os
+import random
 import sys
 from pathlib import Path
 
+from tests.synth_hf import make_hf_model_dir
 from tests.test_contract import SPEC_W2, TARGET_FF
 from tests.test_data import INSTRUCT
 from tests.test_fixed_route import fixed_task
 from tests.test_prepare import WORDS, instruct_rows, make_task
 
-HOURS = {"ff": "0.05", "ff-strict": "0.08", "fx": "0.05"}
+HOURS = {"ff": "0.05", "ff-strict": "0.08", "fx": "0.05", "ff-mem": repr(20.0 / 60.0)}
 FIXED_HOURS = "0.08"
 DROP = {"--cache-root", "--checkpoints-root"}
 KEEP_ENV = ("QUANT_TARGET", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
@@ -154,6 +161,136 @@ def fixed_format_task(base, fmt):
     return argv, env, ckpt
 
 
+# ff-mem: memorise() steps, each count from the same initial model, until the worker's regime probe reads rho_cal
+# under MEM_RHO_MAX; the tail token may move a calibration row's reference loss by at most MEM_TAIL_TOLERANCE.
+MEM_INSTRUCT_ROWS, MEM_SHUFFLE_SEED = 1010, 1214
+MEM_STEPS = (300, 600, 1200, 2400, 4800)
+MEM_RHO_MAX = 0.8
+MEM_TAIL_TOLERANCE = 1e-4
+
+
+def mem_fail(why):
+    raise SystemExit(f"ff-mem: {why}")
+
+
+def mem_rows():
+    """The 1200 train rows of ff-mem: coin_rows and instruct_rows(1010), shuffled by random.Random(1214)."""
+    rows = coin_rows() + instruct_rows(MEM_INSTRUCT_ROWS)
+    random.Random(MEM_SHUFFLE_SEED).shuffle(rows)
+    return rows
+
+
+def check_mem_rows(rows):
+    """memorise() trains on instruct_rows(len(WORDS)) and on coin_rows(): they must be the 19 distinct memorisable
+    rows of the train file (output of five words) and its 190 coin rows (output of one word), each coin row once."""
+    def key(r):
+        return json.dumps(r, sort_keys=True)
+    memorised = [key(r) for r in instruct_rows(len(WORDS))]
+    coins = [key(r) for r in coin_rows()]
+    in_file_memorised = {key(r) for r in rows if len(r["output"].split()) > 1}
+    in_file_coins = [key(r) for r in rows if len(r["output"].split()) == 1]
+    if len(rows) != len(coins) + MEM_INSTRUCT_ROWS:
+        mem_fail(f"{len(rows)} train rows, not {len(coins) + MEM_INSTRUCT_ROWS}")
+    if len(set(memorised)) != 19 or set(memorised) != {key(r) for r in instruct_rows(MEM_INSTRUCT_ROWS)}:
+        mem_fail("the rows memorise() memorises are not the 19 distinct rows of instruct_rows(1010)")
+    if set(memorised) != in_file_memorised:
+        mem_fail("the memorisable rows of the train file are not the rows memorise() memorises")
+    if len(coins) != 190 or len(set(coins)) != 190 or sorted(in_file_coins) != sorted(coins):
+        mem_fail("the coin rows of the train file are not the 190 distinct coin_rows() memorise() trains on")
+
+
+def mem_target(reference_loss):
+    """TARGET_FF (knee 1.04, cap 1.08, curvature 2500) on the reference loss of the calibration rows."""
+    return {**TARGET_FF, "reference_loss": reference_loss, "knee_loss": reference_loss * TARGET_FF["knee"],
+            "bar": reference_loss * TARGET_FF["knee"], "cap_loss": reference_loss * TARGET_FF["cap"]}
+
+
+def write_tail_calibration(model_dir, cal_file, rows):
+    """ff-mem's calibration file: coin_rows tokenised as the worker tokenises train rows, each with one more token at
+    its end (its last token again, label -100), the reference losses measured by the model as it is now on those
+    extended rows. Before writing, the A2 check (PREREG rilis-1214 RESCOPE-3 E.3), exit 1 on a failure: each of the
+    190 rows less its last token is a train row (input_ids and labels), its last label is -100, and the tail moves
+    its reference loss by at most MEM_TAIL_TOLERANCE."""
+    from src.core.chat_labels import IGNORE_INDEX
+    from src.core.data import Example, tokenize_rows
+    from src.core.loss import example_losses
+    from src.core.model import load_model
+    from src.core.tokenizer import TaskTokenizer
+
+    tok = TaskTokenizer(model_dir)
+    n = tok.max_sequence_len()
+    plain = list(tokenize_rows(coin_rows(), INSTRUCT, tok, n))
+    if len(plain) != 190 or IGNORE_INDEX != -100:
+        mem_fail(f"{len(plain)} calibration rows tokenised (190 expected), ignore index {IGNORE_INDEX}")
+    tailed = [Example(e.input_ids + e.input_ids[-1:], e.labels + (IGNORE_INDEX,)) for e in plain]
+    model = load_model(model_dir, "cpu")
+    losses = example_losses(model, tailed, "cpu", 2048)
+    plain_losses = example_losses(model, plain, "cpu", 2048)
+    train = {(e.input_ids, e.labels) for e in tokenize_rows(rows, INSTRUCT, tok, n)}
+    in_train = sum((e.input_ids[:-1], e.labels[:-1]) in train for e in tailed)
+    tail_ignored = sum(e.labels[-1] == -100 for e in tailed)
+    moved = float((losses - plain_losses).abs().max())
+    print(f"ff-mem: A2: {in_train}/{len(tailed)} calibration rows less the tail are train rows, "
+          f"{tail_ignored}/{len(tailed)} tail labels -100, reference loss moved by the tail at most {moved:.3g}",
+          flush=True)
+    if in_train != len(tailed) or tail_ignored != len(tailed) or not moved <= MEM_TAIL_TOLERANCE:
+        mem_fail("A2 failed")
+    reference = float(losses.mean())
+    cal_file.write_text(json.dumps({"task_id": "t1", "reference_model": "org/m", "reference_loss": reference,
+                                    "reference_sku": "cpu",
+                                    "examples": [{"input_ids": list(e.input_ids), "labels": list(e.labels),
+                                                  "reference_loss": float(v)} for e, v in zip(tailed, losses)]}))
+    return reference
+
+
+def mem_regime(argv, env):
+    """The regime the worker's own preparation (src/core/prepare.py) reads for the task, and its log line."""
+    from src.core import prepare
+    from src.core.clock import Clock
+    from src.core.contract import parse_task
+    from src.core.modelspec import read_modelspec
+
+    task = parse_task(argv, env, Path(argv[argv.index("--cache-root") + 1]),
+                      Path(argv[argv.index("--checkpoints-root") + 1]))
+    lines = []
+    regime = prepare.prepare(task, read_modelspec(task.model_dir), Clock(task.hours), lines.append).regime
+    return regime, next((x for x in lines if x.startswith("regime probe:")), "no regime probe line")
+
+
+def mem_task(base):
+    """ff-mem (PREREG rilis-1214 RESCOPE-3 E.1). memorise() runs for 300 steps; when the worker's regime probe reads
+    rho_cal of MEM_RHO_MAX or more, the model goes back to its initial files and memorise() runs again with twice the
+    steps, at most 4800 (exit 1 past that)."""
+    model_dir = make_hf_model_dir(base / "cache" / "models" / "abc123", hidden=128, layers=4, context_len=512)
+    rows = mem_rows()
+    check_mem_rows(rows)
+    argv, env, ckpt = make_task(base, INSTRUCT, lambda n: rows, model_dir=model_dir)
+    initial = {p.name: p.read_bytes() for p in model_dir.iterdir() if p.is_file()}
+    if any(p.is_dir() for p in model_dir.iterdir()):
+        mem_fail(f"the model folder {model_dir} holds a folder")
+    cal_file = Path(env["QUANT_CALIBRATION_PATH"])
+    for steps in MEM_STEPS:
+        for p in model_dir.iterdir():
+            if p.name not in initial:
+                p.unlink()
+        for name, data in initial.items():
+            (model_dir / name).write_bytes(data)
+        memorise(model_dir, steps=steps)
+        reference = write_tail_calibration(model_dir, cal_file, rows)
+        env["QUANT_TARGET"] = json.dumps(mem_target(reference))
+        regime, line = mem_regime(argv, env)
+        print(f"ff-mem: memorise() {steps} steps from the initial model: reference loss {reference:.6f}, {line}",
+              flush=True)
+        if regime.rho_cal < MEM_RHO_MAX:
+            print(f"ff-mem: steps {steps}, rho_cal {regime.rho_cal:.6f} under {MEM_RHO_MAX:g}", flush=True)
+            break
+    else:
+        mem_fail(f"rho_cal {regime.rho_cal:.3f} after {MEM_STEPS[-1]} steps, not under {MEM_RHO_MAX:g}")
+    if ckpt.exists() and any(ckpt.iterdir()):
+        mem_fail(f"the regime probe wrote into {ckpt}")
+    return argv, env, ckpt
+
+
 def maker(name):
     if name == "ff":
         return "freeform", lambda p: make_task(p, INSTRUCT, instruct_rows)
@@ -163,7 +300,10 @@ def maker(name):
         return "fixed", lambda p: fixed_task(p, SPEC_W2)
     if name.startswith("fx-") and name[3:] in FORMATS:
         return "fixed", lambda p: fixed_format_task(p, name[3:])
-    raise SystemExit(f"unknown task {name!r}: ff, ff-strict, fx or fx-<format> with a format of {sorted(FORMATS)}")
+    if name == "ff-mem":
+        return "freeform", mem_task
+    raise SystemExit(f"unknown task {name!r}: ff, ff-strict, ff-mem, fx or fx-<format> with a format of "
+                     f"{sorted(FORMATS)}")
 
 
 def container_form(argv, env, hours):
