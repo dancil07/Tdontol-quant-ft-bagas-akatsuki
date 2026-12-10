@@ -1,14 +1,27 @@
 """Checks on the logs of the tiny tasks run in the image (standard library only).
 
-  markers LOG...                       exit 1 when a log has a line that makes a run invalid (MARKERS)
-  trained --asym LOG SYMMETRIC_LOG...  exit 1 when the asymmetric run published a trained candidate (block-AP or
-                                       end to end) and a symmetric run on the same model and seed did not; also exit 1
-                                       when the asymmetric run published none: then the runs show nothing about the
-                                       symmetric formats' training, and a pass would be empty
+  markers LOG...                       exit 1 when a log has a line that makes a run invalid: MARKERS in every log,
+                                       and FIXED_MARKERS (one candidate whose export or check failed, or whose
+                                       score was not finite) in every log whose path holds `fx-`
+  trained --asym LOG SYMMETRIC_LOG...  exit 1 unless the asymmetric run and every symmetric run each published a
+                                       trained candidate (block-AP or end to end) with a gain of at least MIN_GAIN
+                                       and every symmetric run had a room of at least MIN_HEADROOM; a run with less
+                                       room cannot show here that it trains, and a run that published no trained
+                                       candidate leaves nothing to compare
+  attempted LOG...                     for a symmetric run with too little room for `trained`: exit 1 unless its
+                                       room is below MIN_HEADROOM, every layer 1..n has a `block-ap layer k/n: mse a
+                                       -> b` line and b < a on each, there is an `after block-ap: cal loss` line, and
+                                       there is a `published blockap: r` line or a `candidate blockap not published:
+                                       r ... is not better than the published ...` line
   e-target LOG TASK_DIR                exit 1 unless the run printed `qc.aim: round 1 ... e_target=` and the value is
                                        min(knee - (priced - r) + SLOPE / (2 x curvature), knee - EVAL_GAP) - 1
                                        within 2e-5, with priced and r from the `qc: final` line before it and knee
                                        and curvature from the task's QUANT_TARGET
+
+Floor r: the number of the first `published floor-measured: r` line. Trained r: the smallest number of the
+`published blockap: r` and `published e2e...: r` lines (none: no trained candidate published). Room: floor r - 1.
+Gain: floor r - trained r. The logs print r with 4 decimals; room and gain are rounded to 6 decimals before they
+are compared, so a printed value exactly at a threshold reaches it.
 
 Usage: python3 ops/ci/check_runs.py <check> ...
 """
@@ -19,7 +32,15 @@ from pathlib import Path
 
 MARKERS = ("Traceback", "stage failed:", "block-ap failed", "e2e failed", "lkd failed", "lkd: aborted",
            "FIXED-EXPORT-BROKEN", "FREEFORM-PUBLISH-BROKEN")
-TRAINED = re.compile(r"published (blockap|e2e[\w-]*): r ")
+FIXED_MARKERS = ("not published: export failed", "not published: check failed", "not published: score")
+TRAINED = re.compile(r"published (blockap|e2e[\w-]*): r ([0-9.]+)")
+FLOOR = re.compile(r"published floor-measured: r ([0-9.]+)")
+LAYER = re.compile(r"block-ap layer (\d+)/(\d+): mse (\S+?) -> (\S+?),")
+AFTER = "after block-ap: cal loss"
+BLOCKAP = re.compile(r"published blockap: r ")
+NOT_BETTER = re.compile(r"candidate blockap not published: r \S+ is not better than the published ")
+MIN_GAIN = 0.05
+MIN_HEADROOM = 0.10
 FINAL = re.compile(r"qc: final: c=\S+ alloc=.* r=([0-9.]+) priced at ([0-9.]+) ")
 AIM = re.compile(r"qc\.aim: round 1 c=\S+ .*e_target=(-?[0-9.]+)")
 EVAL_GAP, SLOPE, TOLERANCE = 0.0045, 5.0, 2e-5  # src/core/constants.py FF_AIM_EVAL_GAP, SEARCH_DEFAULT_SLOPE
@@ -29,33 +50,90 @@ def lines(path):
     return Path(path).read_text(errors="replace").splitlines()
 
 
+def floor_r(text):
+    found = [float(m.group(1)) for m in map(FLOOR.search, text) if m]
+    return found[0] if found else None
+
+
+def trained_r(text):
+    found = [float(m.group(2)) for m in map(TRAINED.search, text) if m]
+    return min(found) if found else None
+
+
+def show(v):
+    return "none" if v is None else f"{v:.4f}"
+
+
 def markers(paths):
     bad = 0
     for path in paths:
-        hits = [(i, line) for i, line in enumerate(lines(path), 1) if any(m in line for m in MARKERS)]
+        own = MARKERS + (FIXED_MARKERS if "fx-" in str(path) else ())
+        hits = [(i, line) for i, line in enumerate(lines(path), 1) if any(m in line for m in own)]
         for i, line in hits[:5]:
             print(f"MARKER {path}:{i}: {line.strip()}")
-        print(f"{path}: {len(hits)} marker lines")
+        print(f"{path}: {len(hits)} marker lines" + (" (fixed-run markers included)" if len(own) > len(MARKERS) else ""))
         bad += bool(hits)
     return 1 if bad else 0
 
 
 def trained(asym, symmetric):
-    def published(path):
-        return [m.group(1) for m in map(TRAINED.search, lines(path)) if m]
-
-    reference = published(asym)
-    print(f"{asym}: trained candidates published {reference or 'none'}")
     bad = 0
-    for path in symmetric:
-        got = published(path)
-        ok = bool(got) or not reference
-        print(f"{path}: trained candidates published {got or 'none'} -> {'OK' if ok else 'MISSING'}")
-        bad += not ok
-    if not reference:
-        print(f"{asym}: the asymmetric run published no trained candidate, so these runs cannot show that the "
-              "symmetric formats train as it does: EMPTY")
-        bad += 1
+    for path, sym in [(asym, False)] + [(p, True) for p in symmetric]:
+        text = lines(path)
+        floor, best = floor_r(text), trained_r(text)
+        room = None if floor is None else round(floor - 1.0, 6)
+        gain = None if floor is None or best is None else round(floor - best, 6)
+        problems = []
+        if floor is None:
+            problems.append("no `published floor-measured: r` line")
+        if best is None:
+            problems.append("no trained candidate published")
+        if gain is not None and gain < MIN_GAIN:
+            problems.append(f"gain below MIN_GAIN {MIN_GAIN}")
+        if sym and room is not None and room < MIN_HEADROOM:
+            problems.append(f"room below MIN_HEADROOM {MIN_HEADROOM}: this run cannot show that it trains")
+        print(f"{path} ({'symmetric' if sym else 'asymmetric'}): floor r {show(floor)}, trained r {show(best)}, "
+              f"gain {show(gain)}, room {show(room)} -> {'; '.join(problems) or 'OK'}")
+        bad += bool(problems)
+    return 1 if bad else 0
+
+
+def attempted(paths):
+    bad = 0
+    for path in paths:
+        text = lines(path)
+        floor = floor_r(text)
+        room = None if floor is None else round(floor - 1.0, 6)
+        problems = []
+        if room is None:
+            problems.append("no `published floor-measured: r` line")
+        elif not room < MIN_HEADROOM:
+            problems.append(f"room is not below MIN_HEADROOM {MIN_HEADROOM}: the run belongs to `trained`")
+        layers = [m for m in map(LAYER.search, text) if m]
+        counts = sorted({int(m.group(2)) for m in layers})
+        if not layers:
+            problems.append("no `block-ap layer k/n: mse a -> b` line")
+        elif len(counts) > 1:
+            problems.append(f"the layer lines disagree on the number of layers {counts}")
+        else:
+            missing = sorted(set(range(1, counts[0] + 1)) - {int(m.group(1)) for m in layers})
+            if missing:
+                problems.append(f"no layer line for layer {missing} of {counts[0]}")
+        for m in layers:
+            try:
+                down = float(m.group(4)) < float(m.group(3))
+            except ValueError:
+                down = False
+            if not down:
+                problems.append(f"layer {m.group(1)}/{m.group(2)}: mse {m.group(3)} -> {m.group(4)} is not lower")
+        if not any(AFTER in line for line in text):
+            problems.append(f"no `{AFTER}` line")
+        if not any(BLOCKAP.search(line) or NOT_BETTER.search(line) for line in text):
+            problems.append("no `published blockap: r` line and no `candidate blockap not published: r ... is not "
+                            "better than the published ...` line")
+        print(f"{path}: floor r {show(floor)}, room {show(room)}, {len(layers)} layer lines -> "
+              f"{'; '.join(problems) or 'OK'}")
+        bad += bool(problems)
     return 1 if bad else 0
 
 
@@ -92,6 +170,10 @@ def main():
         if len(args) < 3 or args[0] != "--asym":
             raise SystemExit("usage: check_runs.py trained --asym LOG SYMMETRIC_LOG...")
         return trained(args[1], args[2:])
+    if check == "attempted":
+        if not args:
+            raise SystemExit("usage: check_runs.py attempted LOG...")
+        return attempted(args)
     if check == "e-target":
         return e_target(*args)
     raise SystemExit(f"unknown check {check!r}")

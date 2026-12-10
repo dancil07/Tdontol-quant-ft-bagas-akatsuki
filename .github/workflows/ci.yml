@@ -192,9 +192,12 @@ jobs:
       - name: No line that makes a run invalid in any worker log
         if: always()
         run: python3 quant-tourn/ops/ci/check_runs.py markers ff.log ff-strict.log fx-*.log
-      - name: The symmetric runs publish a trained candidate when the asymmetric run on the same model and seed does
+      - name: W2A16_SYM_G64 (room >= 0.10) and its asymmetric pair each publish a trained candidate at least 0.05 below their floor
         if: always()
-        run: python3 quant-tourn/ops/ci/check_runs.py trained --asym fx-W2A16_ASYM_G64.log fx-W2A16_SYM_G64.log fx-W3A16_SYM_G128.log
+        run: python3 quant-tourn/ops/ci/check_runs.py trained --asym fx-W2A16_ASYM_G64.log fx-W2A16_SYM_G64.log
+      - name: W3A16_SYM_G128 (room < 0.10) trains every layer and its candidate is published or refused on its score
+        if: always()
+        run: python3 quant-tourn/ops/ci/check_runs.py attempted fx-W3A16_SYM_G128.log
       - name: The strict run prints e_target as the formula of the nats line gives it
         if: always()
         run: python3 quant-tourn/ops/ci/check_runs.py e-target ff-strict.log "$GITHUB_WORKSPACE/ci-out/ff-strict"
