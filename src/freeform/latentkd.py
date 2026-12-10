@@ -8,7 +8,9 @@ target after a recovery f_hat is e_pre = min(e_target / (1 - f_hat), LKD_SOURCE_
 along e ~ c^p. The first anchor is the gptq winner, later ones the previous round's c and its measured source excess,
 with p refitted over every source point. f_hat blends LKD_F0 with the recoveries the rounds measured. The first round
 takes LKD_FIRST_SHARE of the time left, later rounds all of it but the reserve; a round after the second runs only when
-the epoch cap ended the round before it early and LKD_NEXT_MIN_SECONDS are left. Pure Python except the round itself."""
+the epoch cap ended the round before it early and LKD_NEXT_MIN_SECONDS are left. The rounds teach up to LKD_ROWS labelled
+train rows (`train_rows`), tokenised once before the first round, where the other stages keep prepare's subset. Pure
+Python except the round itself."""
 from __future__ import annotations
 
 import math
@@ -109,6 +111,58 @@ def _best_se(st) -> float | None:
     return best.ratio.se if best is not None and best.ratio is not None else None
 
 
+def train_rows(task, prepared, clock, log: Callable[[str], None]) -> list:
+    """The rows the latent rounds teach: up to LKD_ROWS labelled train rows, where every other stage keeps
+    `prepared.train` (TRAIN_SUBSET_ROWS rows spread over the train file, src/core/prepare.py). A file of at most
+    TRAIN_SUBSET_ROWS rows: `prepared.train` itself, which holds all of them already. A longer file: LKD_ROWS rows spread
+    evenly over it, taken before any filter as prepare takes its subset, through prepare's pipeline (tokenise, drop the
+    rows whose tokens equal a calibration row's, conform to the calibration format unless that check is ablated); the
+    rounds teach the labelled ones. A failure to read or tokenise, or fewer labelled rows than `prepared.train` has, falls
+    back to `prepared.train`. Either way one line `lkd: train rows: ...` says which, before the first round: the labelled
+    rows used, the rows tokenised, the split's rows, the rows dropped by cause and the seconds spent, or the fallback and
+    its cause. For the prepared rows the counts are prepare's (its subset is the whole split; conforming keeps every row,
+    so the rows dropped as in calibration are the ones it tokenised and does not hold)."""
+    from src.core import data
+    from src.freeform import kd
+
+    began = clock.elapsed()
+    n_prepared = len(kd._labelled_rows(prepared.train))
+
+    def counts(n_used: int, n_split: int, stats, n_calibration: int, which: str) -> str:
+        return (f"lkd: train rows: {n_used} labelled used, of {stats.n_rows} tokenised from the split's {n_split} rows "
+                f"(empty {stats.n_empty}, long {stats.n_long}, render {stats.n_render}, invalid {stats.n_invalid}, "
+                f"in calibration {n_calibration}); {which} ({clock.elapsed() - began:.1f}s)")
+
+    def fallback(why: str) -> list:
+        log(f"lkd: train rows: fallback to the prepared rows: {why}; {n_prepared} labelled rows "
+            f"({clock.elapsed() - began:.1f}s)")
+        return prepared.train
+
+    try:
+        rows = data.load_train_rows(task.train_path)
+        if len(rows) <= constants.TRAIN_SUBSET_ROWS:
+            ps = prepared.stats
+            log(counts(n_prepared, len(rows), ps, ps.n_used - len(prepared.train),
+                       f"these are the prepared rows: the split has at most TRAIN_SUBSET_ROWS "
+                       f"{constants.TRAIN_SUBSET_ROWS} rows"))
+            return prepared.train
+        picked = [rows[i] for i in data.subset_indices(len(rows), constants.LKD_ROWS)]
+        stats = data.TokenizeStats()
+        tokenizer = prepared.tokenizer
+        tokenised = list(data.tokenize_rows(picked, task.dataset_type, tokenizer, tokenizer.max_sequence_len(), stats))
+        kept, n_calibration = data.drop_calibration_rows(tokenised, prepared.calibration)
+        if not ablate.off("format_check"):
+            kept, _ = data.conform_to_calibration(kept, prepared.calibration, tokenizer.bos_token_id)
+        n_labelled = len(kd._labelled_rows(kept))
+    except Exception as e:      # noqa: BLE001  the stage goes on with the prepared rows; the line says why
+        return fallback(f"{type(e).__name__}: {e}")
+    if n_labelled < n_prepared:
+        return fallback(f"{n_labelled} labelled of the {stats.n_rows} rows tokenised from the split's {len(rows)}, "
+                        f"fewer than the prepared rows' {n_prepared}")
+    log(counts(n_labelled, len(rows), stats, n_calibration, f"the other stages keep the prepared {n_prepared}"))
+    return kept
+
+
 def run_latent_rounds(task, ms, publisher, clock, prepared, st, regime: str, log: Callable[[str], None],
                       measurer=None, on_step: Callable[[int], None] | None = None) -> list[Candidate]:
     """The latent rounds, for as long as the clock allows (see the module text); returns the round candidates. Ends with
@@ -153,6 +207,7 @@ def run_latent_rounds(task, ms, publisher, clock, prepared, st, regime: str, log
     anchor_c, anchor_e, p = winner.c, aim.e_s, aim.p
     measured: list[float] = []                 # the recovery f of every round so far
     under: list[float] = []                    # c of the rounds that landed at or under their target
+    taught = train_rows(task, prepared, clock, log)          # its seconds come off the stage before the first share
     first_budget = constants.LKD_FIRST_SHARE * clock.remaining()
     post_seconds, overhead = 0.0, 0.0
     for n in range(1, constants.LKD_MAX_ROUNDS + 1):
@@ -181,7 +236,8 @@ def run_latent_rounds(task, ms, publisher, clock, prepared, st, regime: str, log
         try:
             res = kd.run_kd(st, ms, prepared, tensors, st.teacher, regime, clock, log, budget_seconds=budget - overhead,
                             on_step=on_step, train_levels=True, rows=constants.LKD_ROWS,
-                            max_epochs=constants.LKD_MAX_EPOCHS, walk=constants.LKD_WALK, on_plan=on_plan)
+                            max_epochs=constants.LKD_MAX_EPOCHS, walk=constants.LKD_WALK, on_plan=on_plan,
+                            train_rows=taught)
         except kd.LatentAborted:
             log("lkd: aborted: oom")
             return close(n - 1, f"round {n} ran out of memory at the smallest step plan")

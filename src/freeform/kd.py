@@ -233,12 +233,14 @@ class LatentAborted(Exception):
 @dataclass
 class _Latent:
     """What a latent round adds to a distillation round: its modules, the epoch cap, the walk of the step law, a fixed
-    step count (None: planned from the clock) and the callback that hears each plan (peak rate, steps)."""
+    step count (None: planned from the clock), the callback that hears each plan (peak rate, steps) and the train rows
+    the round teaches from (None: the prepared rows)."""
     modules: dict[str, LatentLinear]
     max_epochs: int
     walk: float | None
     steps: int | None
     on_plan: Callable[[float, int], None] | None
+    train: list | None = None
 
 
 @dataclass
@@ -317,19 +319,21 @@ def run_kd(state, ms, prepared, tensors: dict[str, Quantised], teacher, regime: 
            budget_seconds: float, token_budget: int | None = None,
            on_step: Callable[[int], None] | None = None, governor=None, train_levels: bool = False,
            rows: int | None = None, max_epochs: int | None = None, walk: float | None = None,
-           steps: int | None = None, on_plan: Callable[[float, int], None] | None = None) -> KdResult | None:
+           steps: int | None = None, on_plan: Callable[[float, int], None] | None = None,
+           train_rows: list | None = None) -> KdResult | None:
     """One round of scale distillation. `governor` plans each step (checkpointed blocks, parts of the batch); without
     one, a Governor is made from the model's shapes and the free GPU memory.
 
     With `train_levels` it is a round of latent distillation instead: the levels of the block linears in `tensors` are
     trained as latents (`LatentLinear`, started from the residual a `Quantised` carries), every scale stays frozen, and
     the embedding, the head and any other coded tensor keep their quantised levels. It teaches `rows` labelled rows
-    (KD_ROWS unless given), plans at most `max_epochs` passes (LKD_MAX_EPOCHS unless given) or exactly `steps` steps,
-    peaks at latent_lr(planned steps, walk) on a cosine to zero, calls `on_plan(peak rate, steps)` on each plan, keeps
-    the final state unless an earlier snapshot is lower by more than LKD_SNAPSHOT_EDGE, and raises LatentAborted when
-    out of memory at the smallest step plan. The modules are put back whatever happens."""
+    (KD_ROWS unless given) of `train_rows` (the prepared rows unless given), plans at most `max_epochs` passes
+    (LKD_MAX_EPOCHS unless given) or exactly `steps` steps, peaks at latent_lr(planned steps, walk) on a cosine to zero,
+    calls `on_plan(peak rate, steps)` on each plan, keeps the final state unless an earlier snapshot is lower by more
+    than LKD_SNAPSHOT_EDGE, and raises LatentAborted when out of memory at the smallest step plan. The modules are put
+    back whatever happens. A round of scale distillation always teaches the prepared rows."""
     student, device = state.student, prepared.device
-    train = prepared.train
+    train = train_rows if train_levels and train_rows is not None else prepared.train
     labelled = _labelled_rows(train)
     if len(labelled) < constants.RECOVERY_MIN_ROWS:
         log(f"qc.e2e: {'lkd' if train_levels else 'kd'} skipped: {len(labelled)} labelled train rows, at least "
@@ -337,7 +341,8 @@ def run_kd(state, ms, prepared, tensors: dict[str, Quantised], teacher, regime: 
         return None
     picked = [labelled[j] for j in data.subset_indices(len(labelled), constants.KD_ROWS if rows is None else rows)]
     if train_levels:
-        latent = _Latent({}, constants.LKD_MAX_EPOCHS if max_epochs is None else max_epochs, walk, steps, on_plan)
+        latent = _Latent({}, constants.LKD_MAX_EPOCHS if max_epochs is None else max_epochs, walk, steps, on_plan,
+                         train)
         return _run_latent(state, ms, prepared, tensors, teacher, regime, clock, log, picked, budget_seconds,
                            token_budget, on_step, governor, latent)
     embedding = student.get_input_embeddings()
@@ -409,7 +414,7 @@ def _run_latent(state, ms, prepared, tensors: dict[str, Quantised], teacher, reg
     by the caller's quantisation and stay as they are."""
     student, device = state.student, prepared.device
     if governor is None:
-        governor = _default_governor(ms, prepared.train, picked, device)
+        governor = _default_governor(ms, prepared.train if latent.train is None else latent.train, picked, device)
     started = clock.elapsed()
     originals: list[tuple[str, torch.nn.Module]] = []
     try:
@@ -507,7 +512,8 @@ def round_lr(total_steps: int) -> float:
 
 def _round(state, ms, prepared, scaled, params, teacher, regime, clock, log, picked, started, budget_seconds,
            token_budget, on_step, governor, latent: _Latent | None = None) -> KdResult | None:
-    student, device, train = state.student, prepared.device, prepared.train
+    student, device = state.student, prepared.device
+    train = prepared.train if latent is None or latent.train is None else latent.train
     kind = "kd" if latent is None else "lkd"
     budget = token_budget or constants.KD_TOKENS_PER_STEP
     eval_budget = scoring_token_budget(prepared.tokenizer.max_sequence_len(), ms.vocab, resources.gpu_free_bytes(0))
