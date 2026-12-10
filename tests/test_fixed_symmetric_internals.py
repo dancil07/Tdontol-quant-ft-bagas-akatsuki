@@ -159,3 +159,57 @@ def test_fixed_export_broken_streak_resets_on_a_published_candidate(tmp_path, mo
     assert state.check_fail_streak == 2
     ok, state, _ = _publication(tmp_path, monkeypatch, None, state)  # None: read_back_problem reports no problem
     assert ok and state.check_fail_streak == 0
+
+
+def _attempt(tmp_path, monkeypatch, state, r, best=None, problem=None, export_error=None):
+    """One publish_if_better call with the export, the checks and the publisher faked: `best` is the published score
+    (None: nothing published), `problem` what the checks report, `export_error` an exception the export raises."""
+    monkeypatch.setattr(route, "time", SimpleNamespace(monotonic=lambda: 100.0))
+
+    def export_model(*a, **k):
+        if export_error is not None:
+            raise export_error
+
+    monkeypatch.setattr(checkpoint, "export_model", export_model)
+    monkeypatch.setattr(export, "self_check", lambda *a, **k: None)
+    monkeypatch.setattr(checkpoint, "read_back_problem", lambda *a, **k: problem)
+    monkeypatch.setattr(checkpoint, "output_config", lambda *a, **k: {})
+    publisher = SimpleNamespace(best_score=lambda: best, publish_fixed=lambda *a, **k: None)
+    task = SimpleNamespace(scratch_dir=tmp_path / "scratch", spec=None)
+    lines = []
+    ok = route.publish_if_better(task, None, publisher, state, r, "t", lines.append)
+    return ok, lines
+
+
+def test_not_better_and_not_finite_candidates_neither_reset_nor_extend_the_streak(tmp_path, monkeypatch):
+    """Six check failures interleaved with three candidates that are not better than the published one: the marker
+    is logged at the third check failure (a "not better" candidate in between used to reset the count, so it never
+    appeared), and on every check failure after it."""
+    state = FixedState(None, None, {}, float("inf"), "floor")
+    marked = []
+    for i in range(9):
+        if i % 3 == 2:
+            ok, lines = _attempt(tmp_path, monkeypatch, state, 0.50, best=0.45)
+            assert not ok and any("is not better than the published" in line for line in lines)
+        else:
+            ok, lines = _attempt(tmp_path, monkeypatch, state, 0.40, best=0.45, problem="check broke")
+            assert not ok and any("not published: check failed: check broke" in line for line in lines)
+        marked.append(any(line.startswith("FIXED-EXPORT-BROKEN: ") for line in lines))
+    assert state.check_fail_streak == 6
+    assert marked == [False, False, False, True, True, False, True, True, False]
+    ok, lines = _attempt(tmp_path, monkeypatch, state, float("nan"))
+    assert not ok and state.check_fail_streak == 6 and not any("FIXED-EXPORT-BROKEN" in line for line in lines)
+
+
+def test_export_exceptions_count_towards_the_marker(tmp_path, monkeypatch):
+    state = FixedState(None, None, {}, float("inf"), "floor")
+    for i in range(1, 4):
+        ok, lines = _attempt(tmp_path, monkeypatch, state, 0.40, export_error=OSError("disk full (test)"))
+        assert not ok and state.check_fail_streak == i
+        assert "candidate t not published: export failed: OSError: disk full (test)" in lines
+        assert any(line.startswith("FIXED-EXPORT-BROKEN: ") for line in lines) == (i == 3)
+    marker = next(line for line in lines if line.startswith("FIXED-EXPORT-BROKEN: "))
+    assert marker == ("FIXED-EXPORT-BROKEN: 3 export or check failures since the last publication, latest: "
+                      "export failed: OSError: disk full (test)")
+    ok, _ = _attempt(tmp_path, monkeypatch, state, 0.40, best=None, problem=None)
+    assert ok and state.check_fail_streak == 0
