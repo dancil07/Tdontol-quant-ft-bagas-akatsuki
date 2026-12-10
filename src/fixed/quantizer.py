@@ -165,12 +165,17 @@ class QuantLinear(torch.nn.Module):
 
     @torch.no_grad()
     def thaw(self, weight: torch.Tensor) -> None:
-        """Frozen to latent with latent = weight; scale and zero point are kept."""
+        """Frozen to latent with latent = weight; scale and zero point are kept. The zero point becomes a trainable
+        Parameter again only for an asymmetric format: a symmetric one stays a float32 buffer at its fixed
+        2**(bits-1), out of parameters(), so no optimiser over this module can move it."""
         if self.mode != "frozen":
             raise RuntimeError("thaw() needs frozen mode")
         zero_point = self.zero_point.to(torch.float32)
         del self.zero_point
-        self.zero_point = torch.nn.Parameter(zero_point)
+        if self.symmetric:
+            self.register_buffer("zero_point", zero_point)
+        else:
+            self.zero_point = torch.nn.Parameter(zero_point)
         self.latent = torch.nn.Parameter(weight.detach().to(torch.float32).clone())
         self.codes = None  # the buffer slot stays registered and is empty
         self.residual = None
