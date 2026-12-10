@@ -4,13 +4,17 @@ stored in float32.
 Every coded matrix becomes a module that holds its levels and trains two log multipliers (one per row, one per
 column) on top of the scales it was quantised with. The decoder rebuilds bf16((row x col) x level) in float32 order,
 and so does the module, so the student after the round equals the decoder's reconstruction of the stored scales.
-Nothing here reads the wall clock for a decision: the step time comes from the Clock that is passed in."""
+Nothing here reads the wall clock for a decision: the step time comes from the Clock that is passed in.
+
+Latent distillation (`run_kd(..., train_levels=True)`) turns it around: the scales stay frozen and the levels of the
+block linears are trained, as latents in level units on the frozen grid (`LatentLinear`). The candidate keeps the
+default scale dtype, like a gptq or block-AP candidate."""
 from __future__ import annotations
 
 import gc
 import math
-from dataclasses import dataclass
-from typing import Callable
+from dataclasses import dataclass, field
+from typing import Callable, Sequence
 
 import numpy as np
 import torch
@@ -122,6 +126,121 @@ class ScaledEmbedding(_Scaled):
         return ((rows * cols) * self.levels[ids].to(torch.float32)).to(self.dtype)
 
 
+def latent_lr(steps: int, walk: float | None = None) -> float:
+    """Peak rate of a latent round of `steps` planned steps: walk / sqrt(0.375 x steps), kept in [LKD_LR_MIN,
+    LKD_LR_MAX]; `walk` is LKD_WALK unless given. 0.375 is the mean square of the round's schedule 1/2 (1 + cos(pi t))
+    over t in [0, 1], so gradient noise walks a latent about walk levels whatever the step count."""
+    walk = constants.LKD_WALK if walk is None else walk
+    return min(max(walk / math.sqrt(0.375 * max(int(steps), 1)), constants.LKD_LR_MIN), constants.LKD_LR_MAX)
+
+
+def _round_levels(latent: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
+    """round(latent) inside [lo, hi], float32, a zero level always +0 (the decoder's levels are integers)."""
+    levels = torch.round(latent).clamp_(lo, hi)
+    return levels.masked_fill_(levels == 0, 0.0)
+
+
+class _LatentLinearFn(torch.autograd.Function):
+    """F.linear on the bf16 weight (row x col) x round(latent), built without a graph. Only the input is saved: the
+    weight is rebuilt in backward, where d latent = (G^T x) x grid is formed in float32 (the rounding passes as the
+    identity) and d x = G W."""
+
+    @staticmethod
+    def forward(ctx, x, latent, module, bias):
+        ctx.save_for_backward(x)
+        ctx.module, ctx.latent = module, latent.detach()
+        weight = (module.grid() * _round_levels(ctx.latent, module.lo, module.hi)).to(torch.bfloat16)
+        bias = None if bias is None else bias.to(x.dtype)
+        return F.linear(x, weight.to(x.dtype), bias)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        (x,) = ctx.saved_tensors
+        module = ctx.module
+        grid = module.grid()
+        grad_x = grad_latent = None
+        if ctx.needs_input_grad[0]:
+            weight = (grid * _round_levels(ctx.latent, module.lo, module.hi)).to(torch.bfloat16)
+            grad_x = grad_out @ weight.to(x.dtype)
+        if ctx.needs_input_grad[1]:
+            g = grad_out.reshape(-1, grad_out.shape[-1]).to(torch.float32)
+            grad_latent = (g.T @ x.reshape(-1, x.shape[-1]).to(torch.float32)) * grid      # dL/dW x grid, [out, in]
+        return grad_x, grad_latent, None, None
+
+
+class LatentLinear(torch.nn.Module):
+    """A block linear whose levels are trained as a latent in level units on the frozen grid it was quantised with: the
+    weight is bf16((row x col) x round(latent)) in the decoder's float32 order, round(latent) inside the range of the
+    starting levels. The latent starts at level + the rounding residual (within FF_GRID_RESIDUAL_LIMIT), so the starting
+    weight is the quantised one. The scales are frozen buffers; the latent is the only parameter."""
+
+    def __init__(self, q: Quantised, bias: torch.Tensor | None):
+        super().__init__()
+        levels = q.levels.detach()
+        self.lo, self.hi = float(levels.min()), float(levels.max())
+        self.register_buffer("row_scale", q.row_scale.detach().to(torch.float32).clone())
+        self.register_buffer("col_scale", q.col_scale.detach().to(torch.float32).clone())
+        self.register_buffer("bias", None if bias is None else bias.detach().clone())
+        latent = levels.to(torch.float32)
+        if q.residual is not None:
+            limit = constants.FF_GRID_RESIDUAL_LIMIT
+            latent = latent + q.residual.detach().to(torch.float32).clamp(-limit, limit)
+        self.latent = torch.nn.Parameter(latent)
+
+    def grid(self) -> torch.Tensor:
+        """The step of every weight, row x col, float32."""
+        return self.row_scale[:, None] * self.col_scale[None, :]
+
+    def levels(self) -> torch.Tensor:
+        return _round_levels(self.latent.detach(), self.lo, self.hi)
+
+    def weight(self) -> torch.Tensor:
+        """bf16((row x col) x level), in the float32 order of the decoder."""
+        return (self.grid() * self.levels()).to(torch.bfloat16)
+
+    def quantised(self) -> Quantised:
+        """The current levels with the frozen scales."""
+        return Quantised(self.levels().to(torch.int32), self.row_scale.clone(), self.col_scale.clone())
+
+    def clamp_(self) -> None:
+        """Keep the latent where it rounds inside the starting range (after an optimiser step)."""
+        limit = constants.FF_GRID_RESIDUAL_LIMIT
+        with torch.no_grad():
+            self.latent.clamp_(self.lo - limit, self.hi + limit)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return _LatentLinearFn.apply(x, self.latent, self, self.bias)
+
+
+def kept_state(prices: Sequence[tuple[int, float]], edge: float) -> int:
+    """The step whose state a latent round keeps, from its snapshots (step, priced ratio) in step order, the last one
+    being the final state: the final state, unless an earlier snapshot is lower by more than `edge` (then the lowest
+    earlier one, the earliest on a tie). A final state whose price is not finite loses to any finite earlier one."""
+    last_step, last_price = prices[-1]
+    earlier = [(p, s) for s, p in prices[:-1] if math.isfinite(p)]
+    if not earlier:
+        return last_step
+    low_price, low_step = min(earlier)
+    if not math.isfinite(last_price) or last_price - low_price > edge:
+        return low_step
+    return last_step
+
+
+class LatentAborted(Exception):
+    """A latent round ran out of memory at one row a part with every layer checkpointed."""
+
+
+@dataclass
+class _Latent:
+    """What a latent round adds to a distillation round: its modules, the epoch cap, the walk of the step law, a fixed
+    step count (None: planned from the clock) and the callback that hears each plan (peak rate, steps)."""
+    modules: dict[str, LatentLinear]
+    max_epochs: int
+    walk: float | None
+    steps: int | None
+    on_plan: Callable[[float, int], None] | None
+
+
 @dataclass
 class KdResult:
     summary: measure.Summary
@@ -131,6 +250,11 @@ class KdResult:
     price_after: float
     kept_step: int
     seconds: float
+    r_before: float = math.nan          # ratio r of the state before the first step
+    r_after: float = math.nan           # ratio r of the kept state
+    moved: float = math.nan             # latent rounds: percent of the block-linear levels that left their start
+    kl: list[float] = field(default_factory=list)      # the loss of every step
+    capped: bool = False                # the epoch cap set the step count and the round ran it to the end
 
 
 def _name_of(model, module) -> str:
@@ -191,16 +315,31 @@ def _finite(loss: torch.Tensor, params: list[torch.nn.Parameter]) -> bool:
 
 def run_kd(state, ms, prepared, tensors: dict[str, Quantised], teacher, regime: str, clock, log, *,
            budget_seconds: float, token_budget: int | None = None,
-           on_step: Callable[[int], None] | None = None, governor=None) -> KdResult | None:
+           on_step: Callable[[int], None] | None = None, governor=None, train_levels: bool = False,
+           rows: int | None = None, max_epochs: int | None = None, walk: float | None = None,
+           steps: int | None = None, on_plan: Callable[[float, int], None] | None = None) -> KdResult | None:
     """One round of scale distillation. `governor` plans each step (checkpointed blocks, parts of the batch); without
-    one, a Governor is made from the model's shapes and the free GPU memory."""
+    one, a Governor is made from the model's shapes and the free GPU memory.
+
+    With `train_levels` it is a round of latent distillation instead: the levels of the block linears in `tensors` are
+    trained as latents (`LatentLinear`, started from the residual a `Quantised` carries), every scale stays frozen, and
+    the embedding, the head and any other coded tensor keep their quantised levels. It teaches `rows` labelled rows
+    (KD_ROWS unless given), plans at most `max_epochs` passes (LKD_MAX_EPOCHS unless given) or exactly `steps` steps,
+    peaks at latent_lr(planned steps, walk) on a cosine to zero, calls `on_plan(peak rate, steps)` on each plan, keeps
+    the final state unless an earlier snapshot is lower by more than LKD_SNAPSHOT_EDGE, and raises LatentAborted when
+    out of memory at the smallest step plan. The modules are put back whatever happens."""
     student, device = state.student, prepared.device
     train = prepared.train
     labelled = _labelled_rows(train)
     if len(labelled) < constants.RECOVERY_MIN_ROWS:
-        log(f"qc.e2e: kd skipped: {len(labelled)} labelled train rows, at least {constants.RECOVERY_MIN_ROWS} are needed")
+        log(f"qc.e2e: {'lkd' if train_levels else 'kd'} skipped: {len(labelled)} labelled train rows, at least "
+            f"{constants.RECOVERY_MIN_ROWS} are needed")
         return None
-    picked = [labelled[j] for j in data.subset_indices(len(labelled), constants.KD_ROWS)]
+    picked = [labelled[j] for j in data.subset_indices(len(labelled), constants.KD_ROWS if rows is None else rows)]
+    if train_levels:
+        latent = _Latent({}, constants.LKD_MAX_EPOCHS if max_epochs is None else max_epochs, walk, steps, on_plan)
+        return _run_latent(state, ms, prepared, tensors, teacher, regime, clock, log, picked, budget_seconds,
+                           token_budget, on_step, governor, latent)
     embedding = student.get_input_embeddings()
     head = student.get_output_embeddings()
     plain_embedding = type(embedding).forward is torch.nn.Embedding.forward
@@ -263,6 +402,72 @@ def run_kd(state, ms, prepared, tensors: dict[str, Quantised], teacher, regime: 
     return result
 
 
+def _run_latent(state, ms, prepared, tensors: dict[str, Quantised], teacher, regime: str, clock, log, picked: list[int],
+                budget_seconds: float, token_budget: int | None, on_step, governor, latent: _Latent) -> KdResult | None:
+    """The latent round of run_kd: the block linears become LatentLinear modules for the round and are put back in
+    `finally`; the trained levels are installed after that, one tensor at a time. The other coded tensors were installed
+    by the caller's quantisation and stay as they are."""
+    student, device = state.student, prepared.device
+    if governor is None:
+        governor = _default_governor(ms, prepared.train, picked, device)
+    started = clock.elapsed()
+    originals: list[tuple[str, torch.nn.Module]] = []
+    try:
+        for lin in ms.linears:
+            if lin.layer is not None and lin.name in tensors:
+                path = lin.name.removesuffix(".weight")
+                q = tensors[lin.name]
+                module = LatentLinear(q, student.get_submodule(path).bias).to(device)
+                tensors[lin.name] = Quantised(q.levels, q.row_scale, q.col_scale)    # the residual lives in the latent
+                del q
+                originals.append((path, student.get_submodule(path)))
+                set_module(student, path, module)
+                latent.modules[lin.name] = module
+        if not latent.modules:
+            log("qc.e2e: lkd skipped: no block linear is coded")
+            return None
+        params = [m.latent for m in latent.modules.values()]
+        result = _round(state, ms, prepared, latent.modules, params, teacher, regime, clock, log, picked, started,
+                        budget_seconds, token_budget, on_step, governor, latent=latent)
+        if result is None:
+            return None
+        summary = measure.Summary()
+        for name, q in tensors.items():                 # the default scale dtype, as in a gptq or block-AP candidate
+            if name in latent.modules:
+                summary.add(name, latent.modules[name].quantised())
+            else:
+                summary.add(name, Quantised(q.levels.to(torch.int32), q.row_scale, q.col_scale))
+        if ms.tied_head and ms.head_name is not None:
+            summary.alias(ms.head_name, ms.embed_name)
+        summary.linear_rows = sum(lin.out_features for lin in ms.linears)
+        result.summary = summary
+        moved = count = 0
+        for name, m in latent.modules.items():
+            moved += int((m.levels() != tensors[name].levels.to(device=m.latent.device, dtype=torch.float32)).sum())
+            count += m.latent.numel()
+        result.moved = 100.0 * moved / max(count, 1)
+    finally:
+        for path, module in reversed(originals):
+            set_module(student, path, module)
+    for name, m in latent.modules.items():              # one tensor at a time: build the weight, install it, let it go
+        weight = m.weight()
+        measure.install(student, ms, name, weight)
+        del weight
+    result.seconds = clock.elapsed() - started
+    return result
+
+
+def _level_snapshot(modules: dict[str, LatentLinear]) -> list[torch.Tensor]:
+    """The current levels of every latent module, compact, on the host."""
+    return [compact_levels(m.levels(), copy=True).cpu() for m in modules.values()]
+
+
+def _restore_levels(modules: dict[str, LatentLinear], snapshot: list[torch.Tensor]) -> None:
+    with torch.no_grad():
+        for m, levels in zip(modules.values(), snapshot):
+            m.latent.copy_(levels.to(device=m.latent.device, dtype=torch.float32))
+
+
 def _default_governor(ms, train, picked: list[int], device) -> Governor:
     """The memory governor of a round: the analytic activation estimate of the largest block linear, a budget of
     E2E_ACTIVATION_FRACTION of the free memory of the student's GPU (none on the CPU), and what the loss holds per token
@@ -301,8 +506,9 @@ def round_lr(total_steps: int) -> float:
 
 
 def _round(state, ms, prepared, scaled, params, teacher, regime, clock, log, picked, started, budget_seconds,
-           token_budget, on_step, governor) -> KdResult | None:
+           token_budget, on_step, governor, latent: _Latent | None = None) -> KdResult | None:
     student, device, train = state.student, prepared.device, prepared.train
+    kind = "kd" if latent is None else "lkd"
     budget = token_budget or constants.KD_TOKENS_PER_STEP
     eval_budget = scoring_token_budget(prepared.tokenizer.max_sequence_len(), ms.vocab, resources.gpu_free_bytes(0))
     examples = list(prepared.calibration.examples)
@@ -311,24 +517,39 @@ def _round(state, ms, prepared, scaled, params, teacher, regime, clock, log, pic
     blocks = block_modules(student, ms)
     teacher_device = next(teacher.parameters()).device
     student_cap, step = chunked.softcap_of(student), chunked.chunk_positions(ms.vocab)
-    log(f"qc: kd: the teacher teaches {len(picked)} labelled train rows")
+    log(f"qc: {kind}: the teacher teaches {len(picked)} labelled train rows")
+    ratios: dict[int, float] = {}                     # step -> the ratio r measured there
 
-    def price() -> float:
-        return priced(ratio(example_losses(student, examples, device, eval_budget), prepared.cal_losses), regime)
+    def price(at: int) -> float:
+        measured = ratio(example_losses(student, examples, device, eval_budget), prepared.cal_losses)
+        ratios[at] = measured.r
+        return priced(measured, regime)
 
     eval_began = clock.elapsed()
-    best_price = price_before = price()
+    best_price = price_before = price(0)
     eval_seconds = clock.elapsed() - eval_began       # what one snapshot costs, to be left out of the step budget
     best_step = 0
-    best_params = [p.detach().clone() for p in params]
-    log(f"qc.e2e: kd snapshot at step 0: {price_before:.5f}")
+    if latent is None:
+        best_params = [p.detach().clone() for p in params]
+    else:
+        prices = [(0, price_before)]                 # every snapshot (step, price); the lowest one's levels are kept
+        low_price, low_step, low_levels = price_before, 0, _level_snapshot(latent.modules)
+    log(f"qc.e2e: {kind} snapshot at step 0: {price_before:.5f}")
 
     optimiser = torch.optim.Adam(params, lr=constants.KD_LR)
     pass_batches = len(token_batches(lengths, budget, generator))
     total: int | None = None
     peak_lr = constants.KD_LR                        # the timing steps run at this; the schedule's peak follows `total`
+    epoch_cap = constants.KD_MAX_EPOCHS * pass_batches
+    if latent is not None:
+        epoch_cap = latent.max_epochs * pass_batches
+        # the timing steps run at the rate of the longest round the plan can give, the lowest the step law sets
+        peak_lr = latent_lr(epoch_cap if latent.steps is None else latent.steps, latent.walk)
+        for group in optimiser.param_groups:
+            group["lr"] = peak_lr
     snapshots: set[int] = set()
     done, skipped, last_kl = 0, 0, math.nan
+    kl: list[float] = []
     for p in params:
         p.requires_grad_(True)
 
@@ -430,7 +651,7 @@ def _round(state, ms, prepared, scaled, params, teacher, regime, clock, log, pic
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
                 governor.on_oom()
-                log(f"qc.e2e: kd out of memory at step {done + 1} (attempt {attempt})")
+                log(f"qc.e2e: {kind} out of memory at step {done + 1} (attempt {attempt})")
                 plan, rows_now = last_plan["plan"], last_plan["rows"]
                 if plan.parts >= rows_now and plan.checkpointed >= ms.n_layers:
                     raise _Abort()
@@ -452,7 +673,7 @@ def _round(state, ms, prepared, scaled, params, teacher, regime, clock, log, pic
             # holds no more than what the quantisation, measurement and publication after the loop need
             if (clock.elapsed() - started + last + eval_seconds > budget_seconds
                     or clock.remaining() - last <= keep):
-                log(f"qc.e2e: kd stopped at step {done}: the round's time is spent")
+                log(f"qc.e2e: {kind} stopped at step {done}: the round's time is spent")
                 stopped = True
                 break
         step_began = clock.elapsed()
@@ -461,14 +682,21 @@ def _round(state, ms, prepared, scaled, params, teacher, regime, clock, log, pic
         try:
             loss_value, finite = guarded(batch)
         except _Abort:
-            log(f"qc.e2e: kd stopped at step {done}: out of memory with one row a part and every layer checkpointed")
+            log(f"qc.e2e: {kind} stopped at step {done}: out of memory with one row a part and every layer "
+                f"checkpointed")
+            if latent is not None:
+                raise LatentAborted(f"out of memory at step {done + 1}")
             return None
         done += 1
         if finite and _finite(torch.tensor(loss_value, device=device), params):
             optimiser.step()
             last_kl = loss_value
+            if latent is not None:
+                for m in latent.modules.values():
+                    m.clamp_()
         else:
             skipped += 1
+        kl.append(loss_value)
         optimiser.zero_grad(set_to_none=True)
         if on_step is not None:
             on_step(done)
@@ -478,18 +706,24 @@ def _round(state, ms, prepared, scaled, params, teacher, regime, clock, log, pic
             # leave the time of the snapshot evaluations (the one at step 0 and the final ones) out of the steps
             affordable = int(max(budget_seconds - (constants.KD_SNAPSHOTS + 1) * eval_seconds, 0.0) / per_step)
             if affordable < constants.KD_SNAPSHOTS * 4:
-                log(f"qc.e2e: kd skipped: {budget_seconds:.0f}s at {per_step:.2f}s a step allow {affordable} steps, "
-                    f"at least {constants.KD_SNAPSHOTS * 4} are needed")
+                log(f"qc.e2e: {kind} skipped: {budget_seconds:.0f}s at {per_step:.2f}s a step allow {affordable} "
+                    f"steps, at least {constants.KD_SNAPSHOTS * 4} are needed")
                 return None
-            total = max(_TIMING_STEPS, min(affordable, constants.KD_MAX_EPOCHS * pass_batches))
+            if latent is not None and latent.steps is not None:
+                total = max(_TIMING_STEPS, latent.steps)
+                replanned = True                                             # a fixed count is never re-planned
+            else:
+                total = max(_TIMING_STEPS, min(affordable, epoch_cap))
             if total < constants.KD_SNAPSHOTS:
                 snapshots = set(range(1, total + 1))
             else:
                 snapshots = {total * k // constants.KD_SNAPSHOTS for k in range(1, constants.KD_SNAPSHOTS + 1)}
             snapshots = {max(s, _TIMING_STEPS) for s in snapshots}          # steps already taken cannot be revisited
-            peak_lr = round_lr(total)
+            peak_lr = round_lr(total) if latent is None else latent_lr(total, latent.walk)
             first_total = total
-            log(f"qc.e2e: kd: {total} steps planned, peak rate {peak_lr:.1e}")
+            log(f"qc.e2e: {kind}: {total} steps planned, peak rate {peak_lr:.1e}")
+            if latent is not None and latent.on_plan is not None:
+                latent.on_plan(peak_lr, total)
         elif (total is not None and not replanned and done == _TIMING_STEPS + constants.E2E_MEMORY_MEASUREMENTS):
             # the governor measured during the first steps (they may checkpoint differently from later ones): the step
             # time of the steps after them gives the count, once
@@ -497,42 +731,67 @@ def _round(state, ms, prepared, scaled, params, teacher, regime, clock, log, pic
             later = step_seconds[constants.E2E_MEMORY_MEASUREMENTS:]
             per_step = max(sum(later) / len(later), 1e-9)
             left = budget_seconds - (clock.elapsed() - started) - constants.KD_SNAPSHOTS * eval_seconds
-            total = max(done, min(done + int(max(left, 0.0) / per_step), constants.KD_MAX_EPOCHS * pass_batches))
+            total = max(done, min(done + int(max(left, 0.0) / per_step), epoch_cap))
             snapshots = {s for s in (total * k // constants.KD_SNAPSHOTS for k in range(1, constants.KD_SNAPSHOTS + 1))
                          if s > done}
-            peak_lr = round_lr(total)
-            log(f"qc.e2e: kd: {total} steps re-planned at step {done} from {per_step:.2f}s a step, "
+            peak_lr = round_lr(total) if latent is None else latent_lr(total, latent.walk)
+            log(f"qc.e2e: {kind}: {total} steps re-planned at step {done} from {per_step:.2f}s a step, "
                 f"peak rate {peak_lr:.1e}")
+            if latent is not None and latent.on_plan is not None:
+                latent.on_plan(peak_lr, total)
         if total is not None:
             frac = done / total
             for group in optimiser.param_groups:
-                group["lr"] = peak_lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * frac)))
+                if latent is None:
+                    group["lr"] = peak_lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * frac)))
+                else:                                # a cosine to zero, the schedule of the step law's 0.375
+                    group["lr"] = peak_lr * 0.5 * (1.0 + math.cos(math.pi * frac))
         if done % 200 == 0:
-            log(f"qc.e2e: kd step {done}/{total}: kl {last_kl:.5f} ({clock.elapsed() - started:.0f}s)")
+            log(f"qc.e2e: {kind} step {done}/{total}: kl {last_kl:.5f} ({clock.elapsed() - started:.0f}s)")
         if done in snapshots:
-            current = price()
+            current = price(done)
             taken.add(done)
-            log(f"qc.e2e: kd snapshot at step {done}: {current:.5f}")
-            if current < best_price:
+            log(f"qc.e2e: {kind} snapshot at step {done}: {current:.5f}")
+            if latent is not None:
+                prices.append((done, current))
+                if current < low_price:
+                    low_price, low_step, low_levels = current, done, _level_snapshot(latent.modules)
+            elif current < best_price:
                 best_price, best_step = current, done
                 best_params = [p.detach().clone() for p in params]
     if (stopped or (total is not None and total < first_total)) and done < min_steps:
         # the clock cut the round to fewer than its minimum steps: no candidate (and so no repeat at the same plan)
-        log(f"qc.e2e: kd: {done} steps are fewer than the {min_steps} a round needs")
+        log(f"qc.e2e: {kind}: {done} steps are fewer than the {min_steps} a round needs")
         return None
-    if stopped:
-        if done not in taken:                        # the steps since the last snapshot are not lost
-            current = price()
-            log(f"qc.e2e: kd snapshot at step {done}: {current:.5f}")
-            if current < best_price:
-                best_price, best_step = current, done
-                best_params = [p.detach().clone() for p in params]
-    with torch.no_grad():
-        for p, saved in zip(params, best_params):
-            p.copy_(saved)
+    if latent is not None:
+        if done not in taken:                        # the final state is always read
+            current = price(done)
+            taken.add(done)
+            log(f"qc.e2e: {kind} snapshot at step {done}: {current:.5f}")
+            prices.append((done, current))
+        best_step = kept_state(prices, constants.LKD_SNAPSHOT_EDGE)
+        best_price = dict(prices)[best_step]
+        if best_step != done:                        # an earlier snapshot was lower by more than the edge
+            if best_step != low_step:                # the only levels held are the lowest snapshot's
+                raise RuntimeError(f"lkd: the kept step {best_step} is not the lowest snapshot {low_step}")
+            _restore_levels(latent.modules, low_levels)
+        del low_levels
+    else:
+        if stopped:
+            if done not in taken:                        # the steps since the last snapshot are not lost
+                current = price(done)
+                log(f"qc.e2e: kd snapshot at step {done}: {current:.5f}")
+                if current < best_price:
+                    best_price, best_step = current, done
+                    best_params = [p.detach().clone() for p in params]
+        with torch.no_grad():
+            for p, saved in zip(params, best_params):
+                p.copy_(saved)
     for p in params:
         p.requires_grad_(False)
-    log(f"qc.e2e: kd: {done} steps of {total} in {clock.elapsed() - started:.0f}s, {skipped} skipped for a non-finite "
-        f"loss or gradient; kept step {best_step} ({best_price:.5f}, from {price_before:.5f})")
+    log(f"qc.e2e: {kind}: {done} steps of {total} in {clock.elapsed() - started:.0f}s, {skipped} skipped for a "
+        f"non-finite loss or gradient; kept step {best_step} ({best_price:.5f}, from {price_before:.5f})")
+    capped = (not stopped and total == epoch_cap and (latent is None or latent.steps is None))
     return KdResult(summary=None, steps=done, skipped=skipped, price_before=price_before, price_after=best_price,
-                    kept_step=best_step, seconds=clock.elapsed() - started)
+                    kept_step=best_step, seconds=clock.elapsed() - started, r_before=ratios[0],
+                    r_after=ratios[best_step], kl=kl, capped=capped)

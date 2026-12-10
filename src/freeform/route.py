@@ -213,19 +213,22 @@ def quantise_model(state: FreeformState, ms, c: float, alloc: Allocation) -> Sum
     return summary
 
 
-def quantise_for_kd(state: FreeformState, ms, c: float, alloc: Allocation) -> dict[str, Quantised]:
+def quantise_for_kd(state: FreeformState, ms, c: float, alloc: Allocation,
+                    keep_residual: bool = False) -> dict[str, Quantised]:
     """The whole model quantised at (c, alloc), installed in the student, and returned as one `Quantised` per coded
     tensor (levels in their compact dtype, on the compute device) for scale distillation. No summary is built: the
-    distillation makes its own from the trained scales."""
+    distillation makes its own from the trained scales. With `keep_residual` each block-linear result also carries its
+    rounding residual (latent distillation starts its latents from it)."""
     from src.freeform import kd, measure, sic
     tensors: dict[str, Quantised] = {}
 
     def sink(name: str, q: Quantised) -> None:
         measure.install(state.student, ms, name, sic.reconstruct(q))
+        residual = q.residual.detach().clone() if keep_residual and q.residual is not None else None
         tensors[name] = sic.Quantised(kd.compact_levels(q.levels), q.row_scale.detach().clone(),
-                                      q.col_scale.detach().clone())      # clones: the results are views of a batch
+                                      q.col_scale.detach().clone(), residual)      # clones: views of a batch
     sink(ms.embed_name, quantise_embedding(state, ms, c, alloc))
-    quantise_groups(state, ms, state.groups, c, alloc, sink=sink)
+    quantise_groups(state, ms, state.groups, c, alloc, sink=sink, keep_residual=keep_residual)
     return tensors
 
 
@@ -698,6 +701,23 @@ def run_stages(task, ms, publisher, clock, prepared, log, seq_tokens: int | None
         kdrounds.run_kd_rounds(task, ms, publisher, clock, prepared, st, teacher_price, r_teacher, regime, log,
                                measurer=measurer)
         return st
+    import traceback
+    from src.core import blocktrain
+    from src.freeform import latentkd
+    lkd_on, why = latentkd.armed(task, ms, prepared, st, clock, log)      # "lkd: armed" / "lkd: not armed: <why>"
+    if lkd_on:
+        try:                                                                 # the insurance round
+            run_blockap_rounds(task, ms, publisher, clock, prepared, st, log, seq_tokens=seq_tokens,
+                               measurer=measurer, regime=regime, max_rounds=constants.LKD_BLOCKAP_ROUNDS)
+        except Exception:
+            log("block-ap failed (insurance):\n" + traceback.format_exc())
+            blocktrain.release_cached(prepared.device)
+        try:
+            latentkd.run_latent_rounds(task, ms, publisher, clock, prepared, st, regime, log, measurer=measurer)
+        except Exception:
+            log("lkd failed:\n" + traceback.format_exc())
+            blocktrain.release_cached(prepared.device)
+        return st
     rho = getattr(prepared.regime, "rho_cal", math.nan)
     run_blockap_rounds(task, ms, publisher, clock, prepared, st, log, seq_tokens=seq_tokens,
                        measurer=measurer, regime=regime)    # skips outside the memorised regime
@@ -709,13 +729,15 @@ def run_stages(task, ms, publisher, clock, prepared, log, seq_tokens: int | None
 
 def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformState, log, seq_tokens: int | None = None,
                        on_round: Callable[[int], None] | None = None, measurer=None,
-                       regime: str = "normal") -> list[Candidate]:
+                       regime: str = "normal", max_rounds: int | None = None) -> list[Candidate]:
     """Block-AP rounds after the gptq stage, for as long as the clock allows: each round trains every block at a
     coarser c than the gptq winner, is measured and published like a gptq candidate. Returns the round candidates.
     With the gptq stage's `measurer`, the time kept back after the first round is at least STAGE_RESERVE_FACTOR x (the
     longest measurement plus the longest publication seen: what a round needs after its layers). After a later round
     it is rounds.tail_slack of max(the post time of the round just done, the longest measurement plus the longest
-    publication seen in this run): a round that was not published measures only, and the next one is published."""
+    publication seen in this run): a round that was not published measures only, and the next one is published.
+    `max_rounds` stops the rounds after that many (FF_ROUND_MAX when None); the time of a round is planned as without
+    it."""
     import math
     import torch
     from src.core.loss import price_z
@@ -801,7 +823,8 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
     ladder = 0
     layer_seconds: float | None = budget / ms.n_layers      # round 1 is bounded per layer, steps stay the upper limit
     following = False
-    for n in range(1, constants.FF_ROUND_MAX + 1):
+    last_round = constants.FF_ROUND_MAX if max_rounds is None else max_rounds
+    for n in range(1, last_round + 1):
         log(f"qc.freeform: block-ap round {n} at c={c:.4g} for r {r_target:.4f} ({budget:.0f}s for the layers)")
         rnd = blockap.run_round(state, ms, data, c, alloc, steps, lr, log, layer_seconds=layer_seconds,
                                 should_stop=lambda: clock.remaining() <= 0)
@@ -821,7 +844,9 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
             log(f"qc.aim: round {n} landed r={cand.ratio.r:.5f} recovery={f_round:.4f}")
         if on_round is not None:
             on_round(n)
-        if n == constants.FF_ROUND_MAX:
+        if n == last_round:
+            if max_rounds is not None:
+                log(f"qc.freeform: block-ap stopped after round {n}: {max_rounds} asked")
             break
         longest = measurer.longest
         one_post = longest.get("measure", longest["evaluate"]) + longest["publish"]     # one measurement and one publication
