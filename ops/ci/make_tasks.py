@@ -9,7 +9,9 @@ The tasks, by name:
                  rounds run and print e_target), with a nats target that has the penalty geometry of the 7 Dec R1
                  task: knee 1.0281, penalty_curvature 5062.1; its calibration rows are coin_rows
   fx             fixed W2A16_ASYM_G64, 300 train rows (block-AP has too few sequences: the floor)
-  fx-<FORMAT>    fixed, one of the six launch formats (FORMATS below), 2400 train rows so that block-AP runs
+  fx-<FORMAT>    fixed, one of the six launch formats (FORMATS below), 2400 train rows so that block-AP runs, on the
+                 memorised model of ff-strict with coin_rows as calibration (memorised_task): every format starts from
+                 the same model, rows and seed, and a trained candidate can beat the floor
 
 Run from the repository root:  PYTHONPATH=. uv run python ops/ci/make_tasks.py <out_dir> [name ...]
 With no name: ff and fx.
@@ -129,12 +131,26 @@ def write_calibration(model_dir, cal_file, rows):
     return reference
 
 
-def strict_task(base):
-    argv, env, ckpt = make_task(base, INSTRUCT, large_rows)
+def memorised_task(base, make):
+    """The task `make` builds, on the tiny model after memorise() and with coin_rows as its calibration rows: quantising
+    raises the calibration loss above the reference (r above 1), as it does on a real model, so a stage that pulls the
+    blocks back toward the bf16 teacher can beat the floor. On the random model a 2-bit floor can land below the
+    reference (r 0.994), where no trained candidate is better and none is published."""
+    argv, env, ckpt = make(base)
     model_dir = base / "cache" / "models" / "abc123"
     memorise(model_dir)
     reference = write_calibration(model_dir, Path(env["QUANT_CALIBRATION_PATH"]), coin_rows())
+    return argv, env, ckpt, reference
+
+
+def strict_task(base):
+    argv, env, ckpt, reference = memorised_task(base, lambda p: make_task(p, INSTRUCT, large_rows))
     env["QUANT_TARGET"] = json.dumps(strict_target(reference))
+    return argv, env, ckpt
+
+
+def fixed_format_task(base, fmt):
+    argv, env, ckpt, _ = memorised_task(base, lambda p: fixed_task(p, fixed_spec(fmt), rows=large_rows))
     return argv, env, ckpt
 
 
@@ -146,7 +162,7 @@ def maker(name):
     if name == "fx":
         return "fixed", lambda p: fixed_task(p, SPEC_W2)
     if name.startswith("fx-") and name[3:] in FORMATS:
-        return "fixed", lambda p: fixed_task(p, fixed_spec(name[3:]), rows=large_rows)
+        return "fixed", lambda p: fixed_format_task(p, name[3:])
     raise SystemExit(f"unknown task {name!r}: ff, ff-strict, fx or fx-<format> with a format of {sorted(FORMATS)}")
 
 

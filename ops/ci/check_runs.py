@@ -2,7 +2,9 @@
 
   markers LOG...                       exit 1 when a log has a line that makes a run invalid (MARKERS)
   trained --asym LOG SYMMETRIC_LOG...  exit 1 when the asymmetric run published a trained candidate (block-AP or
-                                       end to end) and a symmetric run on the same model and seed did not
+                                       end to end) and a symmetric run on the same model and seed did not; also exit 1
+                                       when the asymmetric run published none: then the runs show nothing about the
+                                       symmetric formats' training, and a pass would be empty
   e-target LOG TASK_DIR                exit 1 unless the run printed `qc.aim: round 1 ... e_target=` and the value is
                                        min(knee - (priced - r) + SLOPE / (2 x curvature), knee - EVAL_GAP) - 1
                                        within 2e-5, with priced and r from the `qc: final` line before it and knee
@@ -50,6 +52,10 @@ def trained(asym, symmetric):
         ok = bool(got) or not reference
         print(f"{path}: trained candidates published {got or 'none'} -> {'OK' if ok else 'MISSING'}")
         bad += not ok
+    if not reference:
+        print(f"{asym}: the asymmetric run published no trained candidate, so these runs cannot show that the "
+              "symmetric formats train as it does: EMPTY")
+        bad += 1
     return 1 if bad else 0
 
 
