@@ -172,12 +172,35 @@ def write_floor(ms: ModelSpec, spec: QuantSpec, weights_tmp: Path, workers: int,
     return config
 
 
+def layout_values(words: np.ndarray, bits: int, n: int, rows_per_chunk: int = 256) -> np.ndarray:
+    """uint8 [rows, n]: the values a dense pack-quantized tensor holds, read as the validator's layout states it
+    (validator/evaluation/quant_structure.py, packed_layout): value i is stream bits [i*bits, (i+1)*bits), stream
+    bit k is bit k % 32 of word k // 32, least significant first, and the words are int32 two's complement.
+
+    Written from that rule alone, never with export.unpack_codes: a packer and an unpacker that are wrong in the
+    same way pass a round trip together, not this. A value may straddle two words, so each one is cut out of the
+    64-bit window of its first word and the next. Rows are read in chunks to keep the window arrays small."""
+    words = np.asarray(words)
+    rows = words.shape[0]
+    start = np.arange(n, dtype=np.int64) * bits
+    first, shift = start // 32, (start % 32).astype(np.uint64)
+    mask = np.uint64((1 << bits) - 1)
+    values = np.empty((rows, n), dtype=np.uint8)
+    for r0 in range(0, rows, rows_per_chunk):
+        w = words[r0:r0 + rows_per_chunk].astype(np.int64) & 0xFFFFFFFF  # each word's 32 bits as an unsigned value
+        w = np.concatenate([w, np.zeros((w.shape[0], 1), dtype=np.int64)], axis=1).astype(np.uint64)
+        window = w[:, first] | (w[:, first + 1] << np.uint64(32))
+        values[r0:r0 + rows_per_chunk] = ((window >> shift) & mask).astype(np.uint8)
+    return values
+
+
 def decode_mismatch(path: Path, ms: ModelSpec, spec: QuantSpec,
                     quantised: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]) -> str | None:
     """None when every linear's codes, decoded from the written file exactly as the validator's evaluator would
-    (fixed offset 2**(bits-1) when spec.symmetric, never reading a weight_zero_point tensor; the written
-    weight_zero_point otherwise), reproduce the weight quantise_linear itself intended for that linear;
-    otherwise the first mismatch, as a string. Never raises; the caller decides whether that is fatal.
+    (layout_values, this module's own reader of the validator's packed layout; fixed offset 2**(bits-1) when
+    spec.symmetric, never reading a weight_zero_point tensor; the written weight_zero_point, packed along dim 0,
+    otherwise), reproduce the weight quantise_linear itself intended for that linear; otherwise the first mismatch,
+    as a string. Never raises; the caller decides whether that is fatal.
 
     export.self_check only checks tensor names, dtypes, shapes and that the scale is positive and finite: it
     passed a symmetric checkpoint whose codes were built with a free (asymmetric) zero point never written to
@@ -193,13 +216,13 @@ def decode_mismatch(path: Path, ms: ModelSpec, spec: QuantSpec,
             u, scale_bits, zp = quantised[lin.name]
             groups = lin.in_features // spec.group_size
             words = np.asarray(stio.open_tensor(path, f"{prefix}.weight_packed"))
-            u_file = export.unpack_codes(words, bits, lin.in_features)
+            u_file = layout_values(words, bits, lin.in_features)
             scale_file = np.asarray(stio.open_tensor(path, f"{prefix}.weight_scale"))
             if spec.symmetric:
                 z_file = z0  # the validator's decode never reads a tensor for a symmetric format
             else:
                 zwords = np.asarray(stio.open_tensor(path, f"{prefix}.weight_zero_point"))
-                z_file = export.unpack_zero_points(zwords, bits, lin.out_features).astype(np.float32)[..., None]
+                z_file = layout_values(zwords.T, bits, lin.out_features).T.astype(np.float32)[..., None]
             scale_f = _bf16_floats(scale_file)[..., None]
             w_decoded = (u_file.reshape(lin.out_features, groups, spec.group_size).astype(np.float32) - z_file) * scale_f
             # z_own is whatever quantised actually carries (not re-pinned to z0 here): a symmetric zp that drifted
