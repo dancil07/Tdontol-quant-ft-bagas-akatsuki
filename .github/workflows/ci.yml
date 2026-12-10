@@ -146,11 +146,11 @@ jobs:
       - name: Environment for the task helpers
         working-directory: quant-tourn
         run: uv sync --frozen
-      - name: Make the tiny tasks (freeform; freeform on the strict nats line; fixed, two symmetric and one asymmetric)
+      - name: Make the tiny tasks (freeform; freeform on the strict nats line; freeform memorised, ff-mem; fixed, two symmetric and one asymmetric)
         working-directory: quant-tourn
         run: |
           PYTHONPATH=. uv run python ops/ci/make_tasks.py "$GITHUB_WORKSPACE/ci-out" \
-            ff ff-strict fx-W2A16_SYM_G64 fx-W3A16_SYM_G128 fx-W2A16_ASYM_G64
+            ff ff-strict ff-mem fx-W2A16_SYM_G64 fx-W3A16_SYM_G128 fx-W2A16_ASYM_G64
       - name: What the submission believes its CPU count is under --cpus 2
         run: |
           docker run --rm --network none --cpus 2 --memory 6g --entrypoint python "$IMAGE" -c "
@@ -171,6 +171,15 @@ jobs:
         run: |
           set -o pipefail
           python3 ops/ci/run_task.py "$IMAGE" "$GITHUB_WORKSPACE/ci-out/ff-strict" 2>&1 | tee "$GITHUB_WORKSPACE/ff-strict.log"
+      - name: The image holds no ops/ folder (the fixed-fit wrapper of the next step is mounted, never shipped)
+        if: always()
+        run: docker run --rm --entrypoint python "$IMAGE" -c "import os,sys; sys.exit(os.path.exists('/app/ops'))"
+      - name: Freeform task in the memorised regime with the aim exponent fixed at 2.2 (ff-mem, --fixed-fit) in the image
+        if: always()
+        working-directory: quant-tourn
+        run: |
+          set -o pipefail
+          python3 ops/ci/run_task.py --fixed-fit "$IMAGE" "$GITHUB_WORKSPACE/ci-out/ff-mem" 2>&1 | tee "$GITHUB_WORKSPACE/ff-mem.log"
       - name: Fixed tasks in the image (W2A16_SYM_G64, W3A16_SYM_G128, W2A16_ASYM_G64)
         if: always()
         working-directory: quant-tourn
@@ -182,7 +191,7 @@ jobs:
       - name: Lines about resources in the workers' logs
         if: always()
         run: |
-          grep -n "resources:" ff.log ff-strict.log fx-*.log || echo "no 'resources:' line in the logs"
+          grep -n "resources:" ff.log ff-strict.log ff-mem.log fx-*.log || echo "no 'resources:' line in the logs"
       - name: Verify the outputs with the submission's verify_output
         if: always()
         working-directory: quant-tourn
@@ -191,7 +200,12 @@ jobs:
           PYTHONPATH=. uv run python ops/ci/verify_outputs.py "$GITHUB_WORKSPACE/ci-out"
       - name: No line that makes a run invalid in any worker log
         if: always()
-        run: python3 quant-tourn/ops/ci/check_runs.py markers ff.log ff-strict.log fx-*.log
+        run: python3 quant-tourn/ops/ci/check_runs.py markers ff.log ff-strict.log ff-mem.log fx-*.log
+      - name: The ff-mem run used the fixed fit, armed the latent stage, ran a round and printed its closing line
+        if: always()
+        run: |
+          grep -n "ci.fixed-fit:\|lkd: armed\|lkd round [0-9]* done:\|lkd: rounds done after round" ff-mem.log
+          grep -q "ci.fixed-fit:" ff-mem.log && grep -q "lkd: armed" ff-mem.log && grep -q "lkd round 1 done:" ff-mem.log && grep -q "lkd: rounds done after round" ff-mem.log
       - name: W2A16_SYM_G64 (room >= 0.10) and its asymmetric pair each publish a trained candidate at least 0.05 below their floor
         if: always()
         run: python3 quant-tourn/ops/ci/check_runs.py trained --asym fx-W2A16_ASYM_G64.log fx-W2A16_SYM_G64.log
