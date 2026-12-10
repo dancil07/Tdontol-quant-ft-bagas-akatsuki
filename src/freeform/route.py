@@ -869,7 +869,8 @@ def run_blockap_rounds(task, ms, publisher, clock, prepared, state: FreeformStat
                 f"(r {points[-1][1]:.5f}, e_target {e_target:.5f})")
         follow, why = rounds.follow_up_c(aim, e_target, points)
         if follow is None:
-            log(f"qc.aim: rounds done after round {n}: {why}")
+            log(f"qc.aim: rounds done after round {n}: {why}; {clock.remaining():.0f}s of "
+                f"{clock.elapsed() + clock.remaining():.0f}s unused")
             break
         c, step, f_use = follow
         log(f"qc.aim: round {n + 1} follow-up c={c:.4g} step={step:.4f} f_use={f_use:.4f} p={aim.p:.4f} e_target={e_target:.5f}")
