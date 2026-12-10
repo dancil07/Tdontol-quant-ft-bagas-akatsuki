@@ -70,7 +70,10 @@ def next_c(points: list[tuple[float, float]], r_target: float, baseline: float =
         e0 = r0 - baseline
         if (e1 - e0) * (c1 - c0) > 0:
             p = math.log(e1 / e0) / math.log(c1 / c0)
-            guess = c1 * (e_target / e1) ** (1 / p)
+            try:
+                guess = c1 * (e_target / e1) ** (1 / p)
+            except OverflowError:               # a power too large for a float: the clamp below would give c1 * f
+                guess = c1 * f
     return min(max(guess, c1 / f), c1 * f)
 
 
