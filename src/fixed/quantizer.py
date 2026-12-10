@@ -79,8 +79,9 @@ def init_grid(weight: torch.Tensor, bits: int, group_size: int, symmetric: bool 
 
 
 class QuantLinear(torch.nn.Module):
-    """Group-quantised replacement for nn.Linear. Starts in latent mode (float32 latent weight, trainable scale and
-    zero point, straight-through rounding)."""
+    """Group-quantised replacement for nn.Linear. Starts in latent mode (float32 latent weight, trainable scale,
+    straight-through rounding). The zero point is trainable only for an asymmetric format; a symmetric format's is a
+    buffer fixed at 2**(bits-1) in every mode (latent, frozen, after thaw), out of parameters()."""
 
     def __init__(self, weight: torch.Tensor, bias: torch.Tensor | None, bits: int, group_size: int,
                  scale: torch.Tensor, zero_point: torch.Tensor, symmetric: bool = False):
@@ -97,7 +98,7 @@ class QuantLinear(torch.nn.Module):
         if symmetric:
             # Fixed at 2**(bits-1), never searched or trained: a symmetric checkpoint has no tensor to carry a
             # different offset, so this must never be anything else (checkpoint.read_back_problem rejects it
-            # otherwise). A plain buffer, not a Parameter: nothing here asks AdamW to move it.
+            # otherwise). A plain buffer, not a Parameter, here and after thaw(): no optimiser can move it.
             self.register_buffer("zero_point", zero_point.detach().to(torch.float32).clone())
         else:
             self.zero_point = torch.nn.Parameter(zero_point.detach().to(torch.float32).clone())

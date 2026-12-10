@@ -11,6 +11,7 @@ import torch
 
 from src.core import blocks as B
 from src.core import constants
+from src.core.blocktrain import advance
 from src.core.clock import Clock
 from src.core.contract import QuantSpec
 from src.core.data import Example
@@ -18,6 +19,7 @@ from src.core.model import block_modules, load_model
 from src.core.modelspec import read_modelspec
 from src.core.publish import Publisher, verify_output
 from src.fixed import blockap, checkpoint, export, route
+from src.fixed.quantizer import QuantLinear, init_grid
 from src.fixed.route import FixedState
 from src.fixed.trainable import make_trainable
 from tests.synth_hf import make_hf_model_dir
@@ -171,6 +173,7 @@ def test_the_end_to_end_stage_trains_scales_never_zero_points(tmp_path, bits, gr
             loss = model(x, use_cache=False).logits.float().pow(2).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
+            assert all(not q.zero_point.requires_grad and q.zero_point.grad is None for q in quant.values())
             opt.step()
     finally:
         trainable.restore()
@@ -179,3 +182,54 @@ def test_the_end_to_end_stage_trains_scales_never_zero_points(tmp_path, bits, gr
     assert any(not torch.equal(q.scale.detach(), scales[n]) for n, q in quant.items())
     if symmetric:
         assert all(bool((q.zero_point == 2 ** (bits - 1)).all()) for q in quant.values())
+
+
+@pytest.mark.parametrize("bits,group", SYMMETRIC)
+def test_the_symmetric_zero_point_stays_z0_and_takes_no_gradient_while_blockap_trains(tmp_path, monkeypatch, bits, group):
+    """At the end of every block-AP training (the moment freeze() turns the latent weight back into codes), the zero
+    point of a symmetric module is still a float32 buffer exactly equal to 2**(bits-1), takes no gradient and has
+    none: no step of the training could have moved it, rounded or not."""
+    _, ms, _, _, quant, tb, sb, calls, fp_in, q_in = _setup(tmp_path, _spec(bits, group, True))
+    seen = []
+    real_freeze = QuantLinear.freeze
+
+    def freeze(self, reference=None, keep_residual=False):
+        if self.mode == "latent":
+            zp = self.zero_point
+            seen.append((isinstance(zp, torch.nn.Parameter), zp.requires_grad, zp.grad is None, zp.dtype,
+                         bool((zp == 2 ** (bits - 1)).all())))
+        return real_freeze(self, reference, keep_residual)
+
+    monkeypatch.setattr(QuantLinear, "freeze", freeze)
+    for i in range(len(sb)):
+        blockap.train_block(sb[i], tb[i], fp_in, q_in, torch.arange(0, 36), torch.arange(36, 40), calls.kwargs[i],
+                            blockap.BlockPlan(60, 4, 1e-2, 1e-3), torch.Generator().manual_seed(0))
+        if i + 1 < len(sb):
+            advance(sb[i], tb[i], fp_in, q_in, calls.kwargs[i], rows_per_call=16)
+    assert len(seen) == len(quant)
+    assert all(s == (False, False, True, torch.float32, True) for s in seen), seen
+    assert all(q.zero_point.dtype == torch.uint8 and bool((q.zero_point == 2 ** (bits - 1)).all()) for q in quant.values())
+
+
+@pytest.mark.parametrize("bits,group", SYMMETRIC)
+def test_the_code_mover_moves_codes_never_the_symmetric_zero_point(bits, group):
+    """The code mover of the end-to-end stage moves codes one level at a time in frozen mode; the zero point of a
+    symmetric module stays the uint8 buffer 2**(bits-1) throughout."""
+    from src.fixed import codemoves
+    from tests.test_quantizer import weights
+
+    w = weights(inp=2 * group)
+    scale, zp = init_grid(w, bits, group, symmetric=True)
+    q = QuantLinear(w, None, bits, group, scale, zp, symmetric=True)
+    q.freeze(None)
+    zp0 = q.zero_point.clone()
+    mover = codemoves.CodeMover({"a": q}, None, projected_steps=16)
+    mover.attach()
+    codes0 = q.codes.clone()
+    x = torch.randn(4, 2 * group)
+    for _ in range(2):
+        q(x).pow(2).sum().backward()
+    assert mover.v_step() > 0 and not torch.equal(q.codes, codes0)
+    mover.detach()
+    assert not isinstance(q.zero_point, torch.nn.Parameter) and q.zero_point.grad is None
+    assert torch.equal(q.zero_point, zp0) and bool((q.zero_point == 2 ** (bits - 1)).all())
