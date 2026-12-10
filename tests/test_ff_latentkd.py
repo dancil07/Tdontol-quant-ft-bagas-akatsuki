@@ -357,6 +357,13 @@ def test_the_armed_condition_names_why_it_is_off(ready, tmp_path, monkeypatch):
     assert latentkd.armed(task, ms, prepared, state, long, lambda l: None)[0]
 
 
+def test_the_stage_reads_the_gptq_stages_winner_and_points(ready, tmp_path):
+    task, ms, prepared, state, pub = gptq_state(ready, tmp_path)
+    assert latentkd.gptq_winner(state) is state.best
+    assert latentkd.gptq_points(state, state.best.alloc) == [(t.c, t.r) for t in state.trials[state.best.alloc]]
+    assert len(latentkd.gptq_points(state, state.best.alloc)) == len(POINTS)
+
+
 # a latent round on the mini model
 
 def tensors_at(state, ms, c):
