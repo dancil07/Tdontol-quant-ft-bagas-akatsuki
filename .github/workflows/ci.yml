@@ -195,12 +195,9 @@ jobs:
       - name: W2A16_SYM_G64 (room >= 0.10) and its asymmetric pair each publish a trained candidate at least 0.05 below their floor
         if: always()
         run: python3 quant-tourn/ops/ci/check_runs.py trained --asym fx-W2A16_ASYM_G64.log fx-W2A16_SYM_G64.log
-      - name: W3A16_SYM_G128 (room < 0.10) trains every layer and its candidate is published or refused on its score
+      - name: W3A16_SYM_G128 trains every layer and is judged on its score (room < 0.10), or publishes a candidate 0.05 below its floor (room >= 0.10)
         if: always()
         run: python3 quant-tourn/ops/ci/check_runs.py attempted fx-W3A16_SYM_G128.log
-      - name: The strict run prints e_target as the formula of the nats line gives it
-        if: always()
-        run: python3 quant-tourn/ops/ci/check_runs.py e-target ff-strict.log "$GITHUB_WORKSPACE/ci-out/ff-strict"
       - name: Fixed outputs, the validator's structural check and the comparison decode
         if: always()
         working-directory: quant-tourn

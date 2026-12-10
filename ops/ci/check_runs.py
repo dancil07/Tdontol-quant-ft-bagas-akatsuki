@@ -8,11 +8,13 @@
                                        and every symmetric run had a room of at least MIN_HEADROOM; a run with less
                                        room cannot show here that it trains, and a run that published no trained
                                        candidate leaves nothing to compare
-  attempted LOG...                     for a symmetric run with too little room for `trained`: exit 1 unless its
-                                       room is below MIN_HEADROOM, every layer 1..n has a `block-ap layer k/n: mse a
-                                       -> b` line and b < a on each, there is an `after block-ap: cal loss` line, and
-                                       there is a `published blockap: r` line or a `candidate blockap not published:
-                                       r ... is not better than the published ...` line
+  attempted LOG...                     for a symmetric run that may have too little room for `trained`: with a room
+                                       of at least MIN_HEADROOM, exit 1 unless it published a trained candidate with a
+                                       gain of at least MIN_GAIN; with less room, exit 1 unless every layer 1..n has a
+                                       `block-ap layer k/n: mse a -> b` line and b < a on each, there is an `after
+                                       block-ap: cal loss` line, and there is a `published blockap: r` line or a
+                                       `candidate blockap not published: r ... is not better than the published ...`
+                                       line
   e-target LOG TASK_DIR                exit 1 unless the run printed `qc.aim: round 1 ... e_target=` and the value is
                                        min(knee - (priced - r) + SLOPE / (2 x curvature), knee - EVAL_GAP) - 1
                                        within 2e-5, with priced and r from the `qc: final` line before it and knee
@@ -107,8 +109,20 @@ def attempted(paths):
         problems = []
         if room is None:
             problems.append("no `published floor-measured: r` line")
-        elif not room < MIN_HEADROOM:
-            problems.append(f"room is not below MIN_HEADROOM {MIN_HEADROOM}: the run belongs to `trained`")
+            print(f"{path}: floor r none -> {'; '.join(problems)}")
+            bad += 1
+            continue
+        if room >= MIN_HEADROOM:
+            best = trained_r(text)
+            gain = None if best is None else round(floor - best, 6)
+            if best is None:
+                problems.append("no trained candidate published")
+            elif gain < MIN_GAIN:
+                problems.append(f"gain below MIN_GAIN {MIN_GAIN}")
+            print(f"{path}: floor r {show(floor)}, room {show(room)} (at least MIN_HEADROOM {MIN_HEADROOM}: the run "
+                  f"must show that it trains), trained r {show(best)}, gain {show(gain)} -> {'; '.join(problems) or 'OK'}")
+            bad += bool(problems)
+            continue
         layers = [m for m in map(LAYER.search, text) if m]
         counts = sorted({int(m.group(2)) for m in layers})
         if not layers:
