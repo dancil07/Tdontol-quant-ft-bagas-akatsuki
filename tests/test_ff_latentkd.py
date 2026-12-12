@@ -184,8 +184,8 @@ def test_the_step_law_gives_the_four_values_of_the_plan_and_its_bounds():
         got = kd.latent_lr(n, walk)
         assert round(got, 4) == lr and got == pytest.approx(walk / math.sqrt(0.375 * n), rel=1e-12)
     assert kd.latent_lr(1, 0.05) == constants.LKD_LR_MAX == 0.01
-    assert kd.latent_lr(10 ** 9, 0.05) == constants.LKD_LR_MIN == 0.0005
-    assert constants.LKD_WALK == 0.05 and kd.latent_lr(3400) == kd.latent_lr(3400, 0.05)
+    assert kd.latent_lr(10 ** 9, 0.05) == constants.LKD_LR_MIN == 0.00001
+    assert constants.LKD_WALK == 0.003125 and kd.latent_lr(3400) == kd.latent_lr(3400, 0.003125)
     t = (np.arange(100000) + 0.5) / 100000                     # 0.375: the mean square of the round's cosine to zero
     assert float(np.mean((0.5 * (1 + np.cos(np.pi * t))) ** 2)) == pytest.approx(0.375, abs=1e-9)
 
@@ -321,7 +321,7 @@ def test_the_c_law_across_rounds_re_anchors_refits_and_respects_the_under_rule(r
             assert c_got == pytest.approx(c_want, rel=1e-12), (extra, n)
             plan = [l for l in lines if l.startswith(f"lkd round {n}: c=")]
             assert plan == [f"lkd round {n}: c={c_got:.4g} e_target={e_target:.5f} f_hat={f_hat:.4f} "
-                            f"lr={kd.latent_lr(1000, 0.05):.6g} steps=1000"]
+                            f"lr={kd.latent_lr(1000, 0.003125):.6g} steps=1000"]
             f = 1 - (r_post - 1) / (r_pre - 1)
             done = [l for l in lines if l.startswith(f"lkd round {n} done: ")]
             assert done == [f"lkd round {n} done: r_pre={r_pre:.5f} r_post={r_post:.5f} f={f:.4f} moved=1.000% "
