@@ -576,6 +576,7 @@ def _run_latent(state, ms, prepared, tensors: dict[str, Quantised], teacher, reg
         result.moved = moved_percent()
         diag(log, "tail moved", lambda: f"qc.e2e: lkd tail: moved {_now() - moved_began:.1f}s")
     finally:
+        latent.moved = None         # the count holds `latent` and `tensors`: no cycle outlives the round
         for path, module in reversed(originals):
             set_module(student, path, module)
     install_began = _now()
