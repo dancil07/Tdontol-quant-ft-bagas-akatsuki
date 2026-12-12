@@ -112,7 +112,8 @@ def train_block(student_block, teacher_block, fp_in: torch.Tensor, q_in: torch.T
         params = list(student_block.parameters())
         for p in params:
             p.requires_grad_(True)
-        quant_params = [p for m in mods for p in (m.scale, m.zero_point)]
+        # a symmetric format trains its scales only: its zero point is the fixed 2**(bits-1) (a buffer, see thaw)
+        quant_params = [p for m in mods for p in ((m.scale,) if m.symmetric else (m.scale, m.zero_point))]
         quant_param_ids = {id(p) for p in quant_params}
         weight_params = [p for p in params if id(p) not in quant_param_ids]
         opt = torch.optim.AdamW([{"params": quant_params, "lr": plan.lr_quant},

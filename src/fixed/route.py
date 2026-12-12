@@ -24,6 +24,12 @@ if TYPE_CHECKING:
     from src.fixed.quantizer import QuantLinear
 
 
+#: Failures of publish_if_better since the last publication (an export exception or a failed structural/decode
+#: check) before the FIXED-EXPORT-BROKEN marker is logged. Only a publication resets the count: a candidate that
+#: is not finite or not better neither adds to it nor resets it.
+FIXED_EXPORT_BROKEN_STREAK = 3
+
+
 @dataclass
 class FixedState:
     teacher: "torch.nn.Module"  # the bf16 model of Prepared, never changed
@@ -32,6 +38,7 @@ class FixedState:
     best_r: float
     best_note: str
     export_seconds: float = 0.0  # longest publication seen so far: export, checks and publish; the stages keep twice of it back for the exit
+    check_fail_streak: int = 0  # export or check failures of publish_if_better since the last publication; see FIXED_EXPORT_BROKEN_STREAK
 
 
 def run_floor(task, ms, publisher, clock) -> None:
@@ -58,6 +65,14 @@ def publish_if_better(task: "TaskSpec", ms: "ModelSpec", publisher: "Publisher",
     task.scratch_dir.mkdir(parents=True, exist_ok=True)
     path.unlink(missing_ok=True)
     published = False
+    def failed(problem: str) -> bool:
+        state_.check_fail_streak += 1
+        log(f"candidate {note} not published: {problem}")
+        if state_.check_fail_streak >= FIXED_EXPORT_BROKEN_STREAK:
+            log(f"FIXED-EXPORT-BROKEN: {state_.check_fail_streak} export or check failures since the last "
+                f"publication, latest: {problem}")
+        return False
+
     try:
         best = publisher.best_score()
         if not math.isfinite(r):
@@ -70,16 +85,15 @@ def publish_if_better(task: "TaskSpec", ms: "ModelSpec", publisher: "Publisher",
         try:
             checkpoint.export_model(path, state_.model, ms, task.spec, state_.quant)
         except Exception as e:
-            log(f"candidate {note} not published: export failed: {type(e).__name__}: {e}")
-            return False
+            return failed(f"export failed: {type(e).__name__}: {e}")
         problem = export.self_check(path, ms, task.spec) or checkpoint.read_back_problem(
             path, state_.model, ms, task.spec, state_.quant)
         if problem:
             state_.export_seconds = max(state_.export_seconds, time.monotonic() - began)
-            log(f"candidate {note} not published: check failed: {problem}")
-            return False
+            return failed(f"check failed: {problem}")
         publisher.publish_fixed(path, checkpoint.output_config(ms, task.spec), r, note)
         state_.export_seconds = max(state_.export_seconds, time.monotonic() - began)
+        state_.check_fail_streak = 0
         published = True
         state_.best_r, state_.best_note = r, note
         log(f"published {note}: r {r:.4f}")

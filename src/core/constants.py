@@ -392,8 +392,8 @@ FF_ROUND_THREE_SHARE = 0.30
 # small: log run 7 Dec 2026 783a4147 (`745s for the layers` took 753.2 s, `753s` took 732.3 s).
 FF_ROUND_PLAN_TRIM = 0.85
 
-# Most steps of one block in a block-AP round: the steps are bounded by the layer time budget, not by a number from a log.
-FF_BLOCKAP_MAX_STEPS = 12000
+# Most steps of one block in a block-AP round: log `1488 steps` in all rounds of runs A and B.
+FF_BLOCKAP_MAX_STEPS = 1488
 
 # Least share of the last round's layer time a trimmed round may get: log shows a round trimmed to 586 of 754 s run
 # and one of 477 of 741 s not run.
@@ -406,12 +406,8 @@ FF_ROUND_MIN_TRIM = 0.7
 FF_ROUND_POST_FLOOR = 30.0
 FF_ROUND_POST_FACTOR = 1.5
 
-# Most block-AP rounds: the number of rounds is bounded by the clock.
-FF_ROUND_MAX = 40
-
-# Step up in c of a fill round, after the aim has converged: the round goes to the highest c that landed at or under the
-# target times (1 + FF_FILL_STEP / (1 + the fill rounds that landed above the target)).
-FF_FILL_STEP = 0.015
+# Most block-AP rounds: log of run A stops after `block-ap round 6` with 469 s left.
+FF_ROUND_MAX = 6
 
 # Share of the free GPU memory the Fisher backward graph may take, the rest is for the logits: our own choice;
 # log `peak memory 59.6 GiB` on an 80 GB card.

@@ -22,7 +22,7 @@ def quantise_model(model: torch.nn.Module, ms: ModelSpec, spec: QuantSpec) -> di
     """Replace every linear of ms.linears by frozen_from_floor(...); the keys are LinearInfo.name."""
     quant = {}
     for name, linear in linear_modules(model, ms).items():
-        q = frozen_from_floor(linear, spec.weight_bits, spec.group_size)
+        q = frozen_from_floor(linear, spec.weight_bits, spec.group_size, spec.symmetric)
         parent, _, child = name.removesuffix(".weight").rpartition(".")
         setattr(model.get_submodule(parent), child, q)
         quant[name] = q
@@ -80,9 +80,16 @@ def output_config(ms: ModelSpec, spec: QuantSpec) -> dict:
 def read_back_problem(path: Path, model: torch.nn.Module, ms: ModelSpec, spec: QuantSpec,
                       quant: dict[str, QuantLinear]) -> str | None:
     """None when every tensor in the file equals the model state bit for bit (codes, scale bits, zero points and
-    every other tensor as BF16); otherwise the first difference as a string."""
+    every other tensor as BF16); otherwise the first difference as a string.
+
+    A symmetric spec never writes weight_zero_point (the validator's decode assumes the fixed offset
+    2**(bits-1) instead), so there is nothing to read back there; this rejects the model's own zero point when
+    it is not exactly that fixed value, which is the only way a symmetric candidate can silently decode wrong
+    (e.g. block-AP's thaw() makes it trainable again regardless of spec.symmetric).
+    """
     try:
         bits = spec.weight_bits
+        z0 = 2 ** (bits - 1)
         for lin in ms.linears:
             prefix = lin.name.removesuffix(".weight")
             u, scale_bits, zp = quant[lin.name].export()
@@ -91,9 +98,13 @@ def read_back_problem(path: Path, model: torch.nn.Module, ms: ModelSpec, spec: Q
                 return f"{prefix}: codes differ from the model"
             if not np.array_equal(np.asarray(stio.open_tensor(path, f"{prefix}.weight_scale")), scale_bits):
                 return f"{prefix}: scale bits differ from the model"
-            zwords = np.asarray(stio.open_tensor(path, f"{prefix}.weight_zero_point"))
-            if not np.array_equal(export.unpack_zero_points(zwords, bits, lin.out_features), zp):
-                return f"{prefix}: zero points differ from the model"
+            if spec.symmetric:
+                if not np.array_equal(zp, np.full_like(zp, z0)):
+                    return f"{prefix}: zero point is not the fixed {z0} a symmetric format requires"
+            else:
+                zwords = np.asarray(stio.open_tensor(path, f"{prefix}.weight_zero_point"))
+                if not np.array_equal(export.unpack_zero_points(zwords, bits, lin.out_features), zp):
+                    return f"{prefix}: zero points differ from the model"
         for t in _other_tensors(ms):
             if not np.array_equal(np.asarray(stio.open_tensor(path, t.name)), _bf16_bits(_attribute(model, t.name))):
                 return f"{t.name} differs from the model"
@@ -103,7 +114,11 @@ def read_back_problem(path: Path, model: torch.nn.Module, ms: ModelSpec, spec: Q
 
 
 def load_exported(path: Path, model: torch.nn.Module, ms: ModelSpec, spec: QuantSpec) -> dict[str, QuantLinear]:
-    """Install the content of a checkpoint into a fresh model (frozen mode) and return the QuantLinear modules."""
+    """Install the content of a checkpoint into a fresh model (frozen mode) and return the QuantLinear modules.
+
+    A symmetric spec has no weight_zero_point tensor to read: the zero point is the fixed 2**(bits-1) the
+    validator's decode assumes, reconstructed here rather than read.
+    """
     bits, group = spec.weight_bits, spec.group_size
     quant = {}
     for name, linear in linear_modules(model, ms).items():
@@ -111,11 +126,14 @@ def load_exported(path: Path, model: torch.nn.Module, ms: ModelSpec, spec: Quant
         device = linear.weight.device
         scale_bits = np.array(stio.open_tensor(path, f"{prefix}.weight_scale"))
         scale = torch.from_numpy(scale_bits.view(np.int16)).view(torch.bfloat16).to(torch.float32).to(device)
-        zp = export.unpack_zero_points(np.array(stio.open_tensor(path, f"{prefix}.weight_zero_point")), bits,
-                                       linear.out_features)
         codes = export.unpack_codes(np.array(stio.open_tensor(path, f"{prefix}.weight_packed")), bits,
                                     linear.in_features)
-        q = QuantLinear(linear.weight, linear.bias, bits, group, scale, torch.from_numpy(zp.astype(np.int64)).to(device))
+        if spec.symmetric:
+            zp = np.full((linear.out_features, linear.in_features // group), 2 ** (bits - 1), dtype=np.int64)
+        else:
+            zp = export.unpack_zero_points(np.array(stio.open_tensor(path, f"{prefix}.weight_zero_point")), bits,
+                                           linear.out_features).astype(np.int64)
+        q = QuantLinear(linear.weight, linear.bias, bits, group, scale, torch.from_numpy(zp).to(device), spec.symmetric)
         q.freeze(None)
         q.codes = torch.from_numpy(codes).to(device)
         parent, _, child = prefix.rpartition(".")

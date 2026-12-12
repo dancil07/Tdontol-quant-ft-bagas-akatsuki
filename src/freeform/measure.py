@@ -24,6 +24,10 @@ from src.freeform.sic import Quantised
 _BLOCK_ELEMENTS = 1 << 24
 _V = 2 * constants.TABLE_HALF_WIDTH + 1
 
+#: From this many "writing failed" outcomes of publish() in a row, each one also logs the FREEFORM-PUBLISH-BROKEN marker.
+FREEFORM_PUBLISH_BROKEN_AFTER = 2
+_write_failures = 0  # "writing failed" outcomes of publish() in a row in this worker process; a publication resets it
+
 
 def _blocks(rows: int, cols: int):
     step = max(1, _BLOCK_ELEMENTS // max(1, cols))
@@ -257,6 +261,7 @@ def _write_artifact(task, ms, candidate: Candidate, path: Path, levels_dir: Path
 
 
 def publish(task, ms: ModelSpec, publisher, candidate: Candidate, student, log, workers: int) -> bool:
+    global _write_failures
     best = publisher.best_score()
     if not math.isfinite(candidate.score) or (best is not None and candidate.score >= best):
         log(f"qc.freeform: not published: estimated score {candidate.score:.6g} is not below {best}")
@@ -273,7 +278,11 @@ def publish(task, ms: ModelSpec, publisher, candidate: Candidate, student, log, 
         try:
             real = _write_artifact(task, ms, candidate, path, levels_dir, workers)
         except Exception as e:
+            _write_failures += 1
             log(f"qc.freeform: not published: writing failed: {type(e).__name__}: {e}")
+            if _write_failures >= FREEFORM_PUBLISH_BROKEN_AFTER:
+                log(f"FREEFORM-PUBLISH-BROKEN: {_write_failures} consecutive write failures, latest: "
+                    f"{type(e).__name__}: {e}")
             return False
         written = time.monotonic()
         timing = {"verified": written}
@@ -309,6 +318,7 @@ def publish(task, ms: ModelSpec, publisher, candidate: Candidate, student, log, 
             log_timing()
             return False
         candidate.bytes, candidate.score, candidate.published = real, score, True
+        _write_failures = 0
         log(f"qc: published coded artifact: {real / 1e6:.1f} MB")
         log_timing()
         return True
