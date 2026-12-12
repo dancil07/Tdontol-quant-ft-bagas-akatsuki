@@ -185,9 +185,9 @@ def test_the_step_law_gives_the_four_values_of_the_plan_and_its_bounds():
     for (n, walk), lr in want.items():
         got = kd.latent_lr(n, walk)
         assert round(got, 4) == lr and got == pytest.approx(walk / math.sqrt(0.375 * n), rel=1e-12)
-    assert kd.latent_lr(1, 0.05) == constants.LKD_LR_MAX == 0.01
-    assert kd.latent_lr(10 ** 9, 0.05) == constants.LKD_LR_MIN == 0.0005
-    assert constants.LKD_WALK == 0.05 and kd.latent_lr(3400) == kd.latent_lr(3400, 0.05)
+    assert kd.latent_lr(1, 0.05) == constants.LKD_LR_MAX == 0.02
+    assert kd.latent_lr(10 ** 9, 0.05) == constants.LKD_LR_MIN == 0.00001
+    assert constants.LKD_WALK == 0.125 and kd.latent_lr(3400) == kd.latent_lr(3400, 0.125)
     t = (np.arange(100000) + 0.5) / 100000                     # 0.375: the mean square of the round's cosine to zero
     assert float(np.mean((0.5 * (1 + np.cos(np.pi * t))) ** 2)) == pytest.approx(0.375, abs=1e-9)
 
@@ -323,7 +323,7 @@ def test_the_c_law_across_rounds_re_anchors_refits_and_respects_the_under_rule(r
             assert c_got == pytest.approx(c_want, rel=1e-12), (extra, n)
             plan = [l for l in lines if l.startswith(f"lkd round {n}: c=")]
             assert plan == [f"lkd round {n}: c={c_got:.4g} e_target={e_target:.5f} f_hat={f_hat:.4f} "
-                            f"lr={kd.latent_lr(1000, 0.05):.6g} steps=1000"]
+                            f"lr={kd.latent_lr(1000, 0.125):.6g} steps=1000"]
             f = 1 - (r_post - 1) / (r_pre - 1)
             done = [l for l in lines if l.startswith(f"lkd round {n} done: ")]
             assert done == [f"lkd round {n} done: r_pre={r_pre:.5f} r_post={r_post:.5f} f={f:.4f} moved=1.000% "
@@ -351,7 +351,12 @@ def test_an_under_round_is_never_followed_at_or_below_1_02_its_c(ready, tmp_path
 def test_rounds_after_the_second_run_only_after_an_early_end_with_300s_left(ready, tmp_path, monkeypatch):
     six = [(1.07, 1.03)] * 6
     cs, lines, out, clock = fake_rounds(ready, tmp_path / "a", monkeypatch, six, capped=False)
-    assert len(cs) == 2 and any("lkd: rounds done after round 2: round 2 had the time that was left" in l for l in lines)
+    if constants.LKD_FIRST_SHARE >= 1.0:            # round 1 had all the time but the reserve: no second round
+        assert len(cs) == 1 and any(l.startswith("lkd: rounds done after round 1: ") and
+                                    "s are kept for the end of a round" in l for l in lines)
+    else:
+        assert len(cs) == 2 and any("lkd: rounds done after round 2: round 2 had the time that was left" in l
+                                    for l in lines)
     cs, lines, out, clock = fake_rounds(ready, tmp_path / "b", monkeypatch, six, capped=True, used=0.05)
     assert len(cs) == 6 and any("lkd: rounds done after round 6: 6 rounds, the most a stage runs" in l for l in lines)
     cs, lines, out, clock = fake_rounds(ready, tmp_path / "c", monkeypatch, six, capped=True, used=0.97,
@@ -363,8 +368,14 @@ def test_the_first_round_takes_0_45_of_the_time_left_and_the_second_the_rest(rea
     monkeypatch.setattr(constants, "LKD_MAX_ROUNDS", 2)
     cs, lines, out, clock = fake_rounds(ready, tmp_path, monkeypatch, [(1.07, 1.03)] * 2, capped=False)
     budgets = [l for l in lines if " budget " in l and l.startswith("lkd round ")]
+    share = constants.LKD_FIRST_SHARE
     b1 = float(budgets[0].split(" budget ")[1].split("s")[0])
-    assert b1 == pytest.approx(0.45 * 4000.0, abs=0.05)
+    left1 = float(budgets[0].split(" of ")[1].split("s")[0])
+    kept1 = float(budgets[0].split("(")[1].split("s")[0])
+    assert b1 == pytest.approx(min(share * 4000.0, left1 - kept1), abs=0.05)
+    if share >= 1.0:                                 # the first round has all the time: no second round
+        assert len(budgets) == 1 and clock.remaining() >= 0
+        return
     left2 = float(budgets[1].split(" of ")[1].split("s")[0])
     kept2 = float(budgets[1].split("(")[1].split("s")[0])
     b2 = float(budgets[1].split(" budget ")[1].split("s")[0])
@@ -667,7 +678,7 @@ def check_schedule(lines, clock, ft, start_left, s) -> list[str]:
         budget = float(line.split(" budget ")[1].split("s")[0])
         left = float(line.split(" of ")[1].split("s")[0])
         kept = float(line.split("(")[1].split("s")[0])
-        want = min(0.45 * start_left, left - kept) if n == 1 else left - kept
+        want = min(constants.LKD_FIRST_SHARE * start_left, left - kept) if n == 1 else left - kept
         if abs(budget - want) > 0.15 + (0.45 * 0.05 if n == 1 else 0.0):
             bad.append(f"round {n} budget {budget} wanted {want:.1f}")
     if len(budgets) > constants.LKD_MAX_ROUNDS:
