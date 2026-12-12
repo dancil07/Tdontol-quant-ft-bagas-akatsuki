@@ -547,17 +547,17 @@ LKD_EVAL_GAP_EXTRA = 0.0
 # Step law of the latents: the peak rate of a round of N steps is LKD_WALK / sqrt(0.375 N), so the random walk that
 # gradient noise drives stays near LKD_WALK levels at any N: our own choice; log of the public 7 Dec 2026 run
 # (second place) plans 3884 steps, where a fixed rate of 0.01 walks about 0.38 level
-LKD_WALK = 0.05
+LKD_WALK = 0.125
 
 # Bounds of that rate: our own choice; at 0.01 a round of 3400 steps (the size of the public log above) walks about 0.36
 # level, the most we allow
-LKD_LR_MIN = 0.0005
-LKD_LR_MAX = 0.01
+LKD_LR_MIN = 0.00001
+LKD_LR_MAX = 0.02
 
 # Share of the gptq rounding residual a latent starts with: 1.0 starts it at level + residual, 0.0 exactly on its level,
 # half a level from a flip. Our own choice; log of our 12 Dec 2026 A40 run: from the residual start the round-1 price
 # rose from 1.05588 to 1.22400 at step 83
-LKD_START_RESIDUAL = 1.0
+LKD_START_RESIDUAL = 0.0
 
 # Fewest seconds left for the stage to arm: our own choice; log of our 7 Dec 2026 run left 2017 s of its 2700 s unused
 LKD_MIN_SECONDS = 600.0
