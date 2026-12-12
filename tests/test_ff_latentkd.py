@@ -1,9 +1,11 @@
 """Latent distillation (lkd), PREREG rilis-1214 RESCOPE-2 #D / #E: the module and its gradient (L4), the end-state rule,
 the c law and the step law (L8), rounds on the mini model, the stage under a fake clock (L5) and its armed condition."""
 import dataclasses
+import gc
 import math
 import os
 import random
+import weakref
 from types import SimpleNamespace
 
 import numpy as np
@@ -560,6 +562,34 @@ def test_a_failing_memory_reader_only_skips_its_diagnostic_lines(ready, tmp_path
         assert [line for line in stage if line.startswith(f"lkd round {n}: start residual ")] == [
             f"lkd round {n}: start residual {constants.LKD_START_RESIDUAL}, first share {constants.LKD_FIRST_SHARE}, "
             f"walk {constants.LKD_WALK}, lr bounds {constants.LKD_LR_MIN}..{constants.LKD_LR_MAX}"]
+
+
+def test_a_latent_round_lets_go_of_its_modules_and_levels_without_the_cycle_collector(ready, monkeypatch):
+    """Once run_kd returns and the caller drops `tensors`, no LatentLinear module (float32 latents) and no level tensor
+    of the round is alive with the cycle collector off: reference counting alone frees them before the next round."""
+    task, ms, prepared, state, first, lines = ready
+    c = free_c(state, ms) * 30
+    made = []
+    init = kd.LatentLinear.__init__
+
+    def spy(self, *a, **k):
+        init(self, *a, **k)
+        made.append(weakref.ref(self))
+    monkeypatch.setattr(kd.LatentLinear, "__init__", spy)
+    tensors = tensors_at(state, ms, c)
+    levels = [weakref.ref(q.levels) for q in tensors.values()]
+    clock, tick = clock_for()
+    gc.collect()
+    gc.disable()
+    try:
+        res = kd.run_kd(state, ms, prepared, tensors, state.teacher, "memorised", clock, lambda line: None,
+                        budget_seconds=400.0, token_budget=256, on_step=tick, train_levels=True, steps=30, walk=0.14)
+        assert res is not None and res.steps == 30
+        del tensors
+        alive = (sum(r() is not None for r in made), sum(r() is not None for r in levels))
+    finally:
+        gc.enable()
+    assert len(made) > 0 and len(levels) > 0 and alive == (0, 0), alive
 
 
 # L5: the stage under a fake clock
