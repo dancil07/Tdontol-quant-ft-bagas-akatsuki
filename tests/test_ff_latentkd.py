@@ -24,6 +24,8 @@ from tests.test_ff_sic import problem
 
 POINTS = [(9.486e-06, 1.00193), (2.846e-05, 1.01641), (4.306e-05, 1.03911), (4.046e-05, 1.03468)]   # run c1f46a95
 KNEE, CURV, SE = 1.04, 2500.0, 0.002
+MARKERS = ("Traceback", "stage failed:", "block-ap failed", "e2e failed", "lkd failed", "lkd: aborted",
+           "FIXED-EXPORT-BROKEN", "FREEFORM-PUBLISH-BROKEN")
 
 
 @pytest.fixture(autouse=True)
@@ -59,8 +61,10 @@ def test_the_latent_module_starts_on_the_quantised_weight_bit_for_bit():
             assert {n for n, _ in m.named_buffers()} == {"row_scale", "col_scale"}       # frozen scales, no bias here
             back = m.quantised()
             assert torch.equal(back.levels, q.levels) and torch.equal(back.row_scale, q.row_scale)
-            if keep:                                     # the level plus the rounding residual, within 0.49
-                assert torch.equal(m.latent.detach(), q.levels.float() + q.residual.clamp(-0.49, 0.49))
+            if keep:                                     # the level plus LKD_START_RESIDUAL x the residual, within 0.49
+                share = constants.LKD_START_RESIDUAL
+                want = q.levels.float() + share * q.residual.clamp(-0.49, 0.49) if share != 0.0 else q.levels.float()
+                assert torch.equal(bits(m.latent.detach()), bits(want))
                 assert (q.residual.abs() > 0.25).any()
     q = coded(5)
     assert ((q.levels == 0) & (q.residual < 0)).any()          # the case where round() gives -0 and the decoder +0
@@ -121,6 +125,55 @@ def test_the_latent_stays_where_it_rounds_inside_the_starting_range():
     lv = m.levels()
     assert float(lv.max()) == m.hi and float(lv.min()) == m.lo and torch.equal(lv, torch.round(lv))
     assert not torch.signbit(lv[lv == 0]).any()
+
+
+def test_the_start_residual_puts_the_latent_at_level_plus_residual_or_on_the_level(monkeypatch):
+    """LKD_START_RESIDUAL 1.0: the latent is the level + the rounding residual within 0.49, bit for bit the start before
+    the constant; 0.0: exactly the level (+0 for a zero level). Either way the step-0 weight is the quantised one."""
+    for seed in range(3):
+        for gptq in (False, True):
+            q = coded(seed, True, gptq)
+            assert (q.residual.abs() > 0.25).any() and (q.levels == 0).any()
+            monkeypatch.setattr(constants, "LKD_START_RESIDUAL", 1.0)
+            m = kd.LatentLinear(q, None)
+            assert torch.equal(bits(m.latent.detach()), bits(q.levels.float() + q.residual.float().clamp(-0.49, 0.49)))
+            assert torch.equal(bits(m.weight()), bits(sic.reconstruct(q))) and torch.equal(m.quantised().levels, q.levels)
+            monkeypatch.setattr(constants, "LKD_START_RESIDUAL", 0.0)
+            m = kd.LatentLinear(q, None)
+            assert torch.equal(bits(m.latent.detach()), bits(q.levels.float())), (seed, gptq)
+            assert torch.equal(bits(m.weight()), bits(sic.reconstruct(q))) and torch.equal(m.quantised().levels, q.levels)
+
+
+def test_from_the_level_start_a_consistent_gradient_flips_a_level_after_half_a_level_of_steps(monkeypatch):
+    """The guard against latents that never move, at LKD_START_RESIDUAL 0.0: on a constant gradient Adam moves every
+    latent by its rate a step, so from the level start no level flips before 0.5 / lr steps, and right after them every
+    level whose neighbour in the direction of the step lies inside the starting range has flipped by one."""
+    monkeypatch.setattr(constants, "LKD_START_RESIDUAL", 0.0)
+    q = coded(7)
+    m = kd.LatentLinear(q, None)
+    start = q.levels.float()
+    assert torch.equal(bits(m.latent.detach()), bits(start))
+    g = torch.Generator().manual_seed(7)
+    x, up = torch.randn(6, 96, generator=g), torch.randn(6, 24, generator=g)   # fixed: the latent gradient is constant
+    lr = 0.01
+    opt = torch.optim.Adam([m.latent], lr=lr)
+
+    def steps(n: int) -> None:
+        for _ in range(n):
+            opt.zero_grad(set_to_none=True)
+            (m(x).float() * up).sum().backward()
+            opt.step()
+            m.clamp_()
+    half = round(0.5 / lr)
+    steps(half - 1)
+    assert torch.equal(m.levels(), start)                       # 0.49 level at most: no level has flipped yet
+    steps(6)                                                    # 0.55 level: past the boundary
+    grad = m.latent.grad
+    want = (start - torch.sign(grad)).clamp(m.lo, m.hi)
+    clear = grad.abs() > 1e-5                                   # Adam's eps (1e-8) slows only a vanishing gradient
+    assert float(clear.float().mean()) > 0.99
+    assert torch.equal(m.levels()[clear], want[clear])
+    assert float((m.levels() != start).float().mean()) > 0.8
 
 
 # L8: the step law, the end-state rule, the c law
@@ -266,7 +319,7 @@ def test_the_c_law_across_rounds_re_anchors_refits_and_respects_the_under_rule(r
             f_hat = min(0.88, (0.5 * 0.5 + sum(measured)) / (0.5 + len(measured)))
             c_want, _ = law(anchor_c, anchor_e, p, e_target, f_hat, c_s, under)
             assert c_got == pytest.approx(c_want, rel=1e-12), (extra, n)
-            plan = [l for l in lines if l.startswith(f"lkd round {n}: ")]
+            plan = [l for l in lines if l.startswith(f"lkd round {n}: c=")]
             assert plan == [f"lkd round {n}: c={c_got:.4g} e_target={e_target:.5f} f_hat={f_hat:.4f} "
                             f"lr={kd.latent_lr(1000, 0.05):.6g} steps=1000"]
             f = 1 - (r_post - 1) / (r_pre - 1)
@@ -389,7 +442,12 @@ def test_a_latent_round_trains_the_levels_only_and_keeps_the_decoder_invariant(r
                     token_budget=256, on_step=tick, train_levels=True, steps=30, walk=0.14,
                     on_plan=lambda lr, steps: plans.append((lr, steps)))
     assert res is not None and res.steps == 30 and plans == [(kd.latent_lr(30, 0.14), 30)] and len(res.kl) == 30
-    assert 0 < res.moved < 100 and math.isfinite(res.r_before) and math.isfinite(res.r_after)
+    # the movement follows LKD_START_RESIDUAL: from level + residual some latents start next to a rounding boundary and
+    # levels move; from the level itself every latent is half a level from one, further than 30 steps at a rate of at
+    # most LKD_LR_MAX reliably go (that start has its own test: a flip after 0.5 / lr steps)
+    moves = constants.LKD_START_RESIDUAL != 0.0
+    assert (0 < res.moved < 100 if moves else 0 <= res.moved < 100)
+    assert math.isfinite(res.r_before) and math.isfinite(res.r_after)
     assert res.kept_step in {30} | {30 * k // 4 for k in range(0, 4)} and not res.capped
     coded_ = res.summary.coded
     assert set(coded_) == set(tensors) and {cd.scale_dtype for cd in coded_.values()} == {"BF16"}
@@ -406,7 +464,7 @@ def test_a_latent_round_trains_the_levels_only_and_keeps_the_decoder_invariant(r
         if name not in block:
             assert torch.equal(lv, s), name                      # embedding and head are frozen
     assert any(not torch.equal(torch.from_numpy(np.asarray(coded_[n].levels)).to(torch.int64),
-                               start[n].to(torch.int64)) for n in block)
+                               start[n].to(torch.int64)) for n in block) or not moves
     assert not any(isinstance(m, kd.LatentLinear) for m in state.student.modules())
     assert all(np.array_equal(measure.student_bits(state.teacher, ms, n), b) for n, b in teacher_bits.items())
     text = "\n".join(out)
@@ -457,6 +515,51 @@ def test_the_epoch_cap_ends_a_round_early_and_says_so(ready, monkeypatch):
     res = kd.run_kd(state, ms, prepared, tensors_at(state, ms, c), state.teacher, "memorised", clock, lambda l: None,
                     budget_seconds=400.0, token_budget=256, on_step=tick, train_levels=True, max_epochs=1, rows=64)
     assert res is not None and res.capped and 1 <= res.steps <= 20
+
+
+def test_a_failing_memory_reader_only_skips_its_diagnostic_lines(ready, tmp_path, monkeypatch):
+    """The diagnostic lines of a latent round (kl, moved, Adam, tail) all print with the memory reader working, none
+    skipped; when the reader raises, the lines that carry memory become `lkd diag skipped`, the round and the stage
+    complete, and no line carries a run-legality marker."""
+    task, ms, prepared, state, first, lines = ready
+    c = free_c(state, ms) * 30
+
+    def round_lines() -> list[str]:
+        clock, tick = clock_for()
+        out = []
+        res = kd.run_kd(state, ms, prepared, tensors_at(state, ms, c), state.teacher, "memorised", clock, out.append,
+                        budget_seconds=400.0, token_budget=256, on_step=tick, train_levels=True, steps=30, walk=0.14)
+        assert res is not None and res.steps == 30 and res.summary is not None and math.isfinite(res.moved)
+        assert not any(isinstance(m, kd.LatentLinear) for m in state.student.modules())
+        assert not any(mk in line for line in out for mk in MARKERS)
+        return out
+    out = round_lines()
+    assert not any("lkd diag skipped" in line for line in out)
+    for want in ("qc.e2e: lkd step 1/None: kl ", "qc.e2e: lkd step 5/30: kl ", "qc.e2e: lkd step 25/30: kl ",
+                 "qc.e2e: lkd moved at step 5: ", "qc.e2e: lkd moved at step 10: ", "qc.e2e: lkd moved at step 30: ",
+                 "qc.e2e: lkd adam at step 25: mean|u| ", "qc.e2e: lkd adam at step 30: mean|u| ",
+                 "qc.e2e: lkd tail: begins (rss ", "qc.e2e: lkd tail: summary ", "qc.e2e: lkd tail: moved ",
+                 "qc.e2e: lkd tail: install "):
+        assert any(line.startswith(want) for line in out), want
+
+    def broken():
+        raise RuntimeError("injected into the memory reader")
+    monkeypatch.setattr(kd, "memory_line", broken)
+    out = round_lines()
+    assert [line for line in out if "lkd diag skipped" in line] == [
+        f"qc.e2e: lkd diag skipped: {what}: RuntimeError" for what in ("tail begins", "tail summary", "tail install")]
+    assert any(line.startswith("qc.e2e: lkd tail: moved ") for line in out)
+    assert any(line.startswith("qc.e2e: lkd moved at step 5: ") for line in out)
+    monkeypatch.setattr(constants, "LKD_MAX_ROUNDS", 2)
+    cs, stage, done, clock = fake_rounds(ready, tmp_path, monkeypatch, [(1.07, 1.03)] * 2)
+    assert len(done) == 2 and any(line.startswith("lkd: rounds done after round 2: ") for line in stage)
+    assert [line for line in stage if "lkd diag skipped" in line] == [
+        f"qc.e2e: lkd diag skipped: round {what}: RuntimeError" for _ in (1, 2) for what in ("memory", "post")]
+    assert not any(mk in line for line in stage for mk in MARKERS)
+    for n in (1, 2):                                             # the settings of the round, once a round
+        assert [line for line in stage if line.startswith(f"lkd round {n}: start residual ")] == [
+            f"lkd round {n}: start residual {constants.LKD_START_RESIDUAL}, first share {constants.LKD_FIRST_SHARE}, "
+            f"walk {constants.LKD_WALK}, lr bounds {constants.LKD_LR_MIN}..{constants.LKD_LR_MAX}"]
 
 
 # L5: the stage under a fake clock

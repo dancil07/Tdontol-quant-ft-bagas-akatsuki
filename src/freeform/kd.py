@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import gc
 import math
+import time
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
@@ -28,10 +29,118 @@ from src.core.prepare import scoring_token_budget
 from src.core.teacher import _MIN_LOG_REST, _MIN_REST_MASS, kd_loss
 from src.freeform import measure
 from src.freeform.batches import token_batches
+from src.freeform.latentkd import unmarked
 from src.freeform.sic import Quantised
 
 _IGNORE = -100
 _TIMING_STEPS = 3
+_MOVED_STEPS = (5, 10, 25, 50, 100)      # steps of a latent round's `lkd moved` line, besides every snapshot
+_ADAM_STEPS = (25, 100)                  # steps of its `lkd adam` line, besides every snapshot
+
+
+def _now() -> float:
+    """Wall seconds for the diagnostic lines only, never a decision; NaN when the timer cannot be read."""
+    try:
+        return time.monotonic()
+    except Exception:       # noqa: BLE001  a diagnostic never stops the round
+        return math.nan
+
+
+def diag(log, what: str, make: Callable[[], str | None]) -> None:
+    """One diagnostic line of a latent round, never a decision: `make()` builds it (None: no line). When that raises,
+    `qc.e2e: lkd diag skipped: <what>: <type>` is printed instead and the round goes on. Neither line carries a
+    run-legality marker."""
+    try:
+        line = make()
+    except Exception as e:  # noqa: BLE001  a diagnostic never stops the round
+        line = f"qc.e2e: lkd diag skipped: {what}: {type(e).__name__}"
+    if line is not None:
+        log(unmarked(line))
+
+
+def _proc_bytes(path: str, key: str) -> int | None:
+    """The `key:` line of a /proc file, in kB, as bytes; None when it cannot be read."""
+    try:
+        with open(path) as f:
+            for line in f:
+                if line.startswith(key + ":"):
+                    return int(line.split()[1]) * 1024
+    except Exception:       # noqa: BLE001
+        return None
+    return None
+
+
+def _cgroup_value(path: str) -> int | str | None:
+    """A cgroup memory file: its byte count, the word `max` (no limit), or None when it cannot be read."""
+    try:
+        with open(path) as f:
+            word = f.read().split()[0]
+        return "max" if word == "max" else int(word)
+    except Exception:       # noqa: BLE001
+        return None
+
+
+def _gib(n: int | str | None) -> str:
+    if n is None:
+        return "n/a"
+    if n == "max" or n >= 2 ** 62:         # no limit: cgroup v2 writes `max`, v1 a page-rounded 2^63
+        return "max"
+    return f"{n / 2 ** 30:.2f}"
+
+
+def memory_line() -> str:
+    """`rss aG peak bG avail cG cgroup d/eG cuda f/gG` for the diagnostic lines of a latent round: this process's
+    resident and peak memory (/proc/self/status), the host's available memory (/proc/meminfo), the memory cgroup's use
+    and limit (cgroup v2, else v1) and torch's allocated and reserved CUDA memory. What cannot be read is `n/a`. Never
+    raises."""
+    try:
+        def gib(n) -> str:
+            text = _gib(n)
+            return text if text == "n/a" else text + "G"
+        status = "/proc/self/status"
+        used = _cgroup_value("/sys/fs/cgroup/memory.current")
+        limit = _cgroup_value("/sys/fs/cgroup/memory.max")
+        if used is None:
+            used = _cgroup_value("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+            limit = _cgroup_value("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+        cgroup = "n/a" if used is None else f"{_gib(used)}/{_gib(limit)}G"
+        cuda = "n/a"
+        try:
+            if torch.cuda.is_available():
+                cuda = f"{_gib(torch.cuda.memory_allocated())}/{_gib(torch.cuda.memory_reserved())}G"
+        except Exception:   # noqa: BLE001
+            cuda = "n/a"
+        return (f"rss {gib(_proc_bytes(status, 'VmRSS'))} peak {gib(_proc_bytes(status, 'VmHWM'))} "
+                f"avail {gib(_proc_bytes('/proc/meminfo', 'MemAvailable'))} cgroup {cgroup} cuda {cuda}")
+    except Exception:       # noqa: BLE001  never raises
+        return "rss n/a peak n/a avail n/a cgroup n/a cuda n/a"
+
+
+def _adam_line(optimiser: torch.optim.Optimizer, at: int) -> str:
+    """`qc.e2e: lkd adam at step N: mean|u| A share>0.3 B share>0.6 C` over every latent, u = m_hat / (sqrt(v_hat) + eps)
+    (the step of Adam in units of its rate), one module at a time, without a graph; raises when no latent has a state."""
+    total, over3, over6, count = 0.0, 0, 0, 0
+    with torch.no_grad():
+        for group in optimiser.param_groups:
+            beta1, beta2 = group["betas"]
+            for p in group["params"]:
+                s = optimiser.state.get(p)
+                if not s:
+                    continue
+                t = float(s["step"])
+                u = s["exp_avg_sq"].sqrt()
+                u.div_(math.sqrt(1.0 - beta2 ** t)).add_(group["eps"])
+                torch.div(s["exp_avg"], u, out=u)
+                u.div_(1.0 - beta1 ** t).abs_()
+                total += float(u.sum(dtype=torch.float64))
+                over3 += int((u > 0.3).sum())
+                over6 += int((u > 0.6).sum())
+                count += u.numel()
+                del u
+    if count == 0:
+        raise ValueError("no latent has an Adam state")
+    return (f"qc.e2e: lkd adam at step {at}: mean|u| {total / count:.4f} share>0.3 {over3 / count:.4f} "
+            f"share>0.6 {over6 / count:.4f}")
 
 
 def compact_levels(levels: torch.Tensor, copy: bool = True) -> torch.Tensor:
@@ -171,8 +280,9 @@ class _LatentLinearFn(torch.autograd.Function):
 class LatentLinear(torch.nn.Module):
     """A block linear whose levels are trained as a latent in level units on the frozen grid it was quantised with: the
     weight is bf16((row x col) x round(latent)) in the decoder's float32 order, round(latent) inside the range of the
-    starting levels. The latent starts at level + the rounding residual (within FF_GRID_RESIDUAL_LIMIT), so the starting
-    weight is the quantised one. The scales are frozen buffers; the latent is the only parameter."""
+    starting levels. The latent starts at level + LKD_START_RESIDUAL x the rounding residual (within
+    FF_GRID_RESIDUAL_LIMIT; 0.0: exactly the level), so the starting weight is the quantised one. The scales are frozen
+    buffers; the latent is the only parameter."""
 
     def __init__(self, q: Quantised, bias: torch.Tensor | None):
         super().__init__()
@@ -182,9 +292,10 @@ class LatentLinear(torch.nn.Module):
         self.register_buffer("col_scale", q.col_scale.detach().to(torch.float32).clone())
         self.register_buffer("bias", None if bias is None else bias.detach().clone())
         latent = levels.to(torch.float32)
-        if q.residual is not None:
+        if q.residual is not None and constants.LKD_START_RESIDUAL != 0.0:
             limit = constants.FF_GRID_RESIDUAL_LIMIT
-            latent = latent + q.residual.detach().to(torch.float32).clamp(-limit, limit)
+            residual = q.residual.detach().to(torch.float32)
+            latent = latent + constants.LKD_START_RESIDUAL * residual.clamp(-limit, limit)
         self.latent = torch.nn.Parameter(latent)
 
     def grid(self) -> torch.Tensor:
@@ -233,14 +344,15 @@ class LatentAborted(Exception):
 @dataclass
 class _Latent:
     """What a latent round adds to a distillation round: its modules, the epoch cap, the walk of the step law, a fixed
-    step count (None: planned from the clock), the callback that hears each plan (peak rate, steps) and the train rows
-    the round teaches from (None: the prepared rows)."""
+    step count (None: planned from the clock), the callback that hears each plan (peak rate, steps), the train rows
+    the round teaches from (None: the prepared rows) and the count of the levels that left their start (percent)."""
     modules: dict[str, LatentLinear]
     max_epochs: int
     walk: float | None
     steps: int | None
     on_plan: Callable[[float, int], None] | None
     train: list | None = None
+    moved: Callable[[], float] | None = None
 
 
 @dataclass
@@ -417,6 +529,15 @@ def _run_latent(state, ms, prepared, tensors: dict[str, Quantised], teacher, reg
         governor = _default_governor(ms, prepared.train if latent.train is None else latent.train, picked, device)
     started = clock.elapsed()
     originals: list[tuple[str, torch.nn.Module]] = []
+
+    def moved_percent() -> float:
+        """Percent of the block-linear levels that left their start (the levels `tensors` keeps for the round)."""
+        moved = count = 0
+        for name, m in latent.modules.items():
+            moved += int((m.levels() != tensors[name].levels.to(device=m.latent.device, dtype=torch.float32)).sum())
+            count += m.latent.numel()
+        return 100.0 * moved / max(count, 1)
+    latent.moved = moved_percent
     try:
         for lin in ms.linears:
             if lin.layer is not None and lin.name in tensors:
@@ -436,30 +557,41 @@ def _run_latent(state, ms, prepared, tensors: dict[str, Quantised], teacher, reg
                         budget_seconds, token_budget, on_step, governor, latent=latent)
         if result is None:
             return None
+        diag(log, "tail begins", lambda: f"qc.e2e: lkd tail: begins ({memory_line()})")
+        summary_began = _now()
         summary = measure.Summary()
         for name, q in tensors.items():                 # the default scale dtype, as in a gptq or block-AP candidate
+            add_began = _now()
             if name in latent.modules:
                 summary.add(name, latent.modules[name].quantised())
             else:
                 summary.add(name, Quantised(q.levels.to(torch.int32), q.row_scale, q.col_scale))
+            diag(log, "tail slow summary", lambda: _slow_summary(name, add_began))
         if ms.tied_head and ms.head_name is not None:
             summary.alias(ms.head_name, ms.embed_name)
         summary.linear_rows = sum(lin.out_features for lin in ms.linears)
         result.summary = summary
-        moved = count = 0
-        for name, m in latent.modules.items():
-            moved += int((m.levels() != tensors[name].levels.to(device=m.latent.device, dtype=torch.float32)).sum())
-            count += m.latent.numel()
-        result.moved = 100.0 * moved / max(count, 1)
+        diag(log, "tail summary", lambda: f"qc.e2e: lkd tail: summary {_now() - summary_began:.1f}s ({memory_line()})")
+        moved_began = _now()
+        result.moved = moved_percent()
+        diag(log, "tail moved", lambda: f"qc.e2e: lkd tail: moved {_now() - moved_began:.1f}s")
     finally:
         for path, module in reversed(originals):
             set_module(student, path, module)
+    install_began = _now()
     for name, m in latent.modules.items():              # one tensor at a time: build the weight, install it, let it go
         weight = m.weight()
         measure.install(student, ms, name, weight)
         del weight
+    diag(log, "tail install", lambda: f"qc.e2e: lkd tail: install {_now() - install_began:.1f}s ({memory_line()})")
     result.seconds = clock.elapsed() - started
     return result
+
+
+def _slow_summary(name: str, began: float) -> str | None:
+    """The tail's line for one tensor whose summary entry took more than 2 s, else None."""
+    took = _now() - began
+    return f"qc.e2e: lkd tail: slow summary {name} {took:.1f}s" if took > 2.0 else None
 
 
 def _level_snapshot(modules: dict[str, LatentLinear]) -> list[torch.Tensor]:
@@ -543,6 +675,14 @@ def _round(state, ms, prepared, scaled, params, teacher, regime, clock, log, pic
     log(f"qc.e2e: {kind} snapshot at step 0: {price_before:.5f}")
 
     optimiser = torch.optim.Adam(params, lr=constants.KD_LR)
+
+    def lkd_lines(at: int, moved: bool, adam: bool) -> None:
+        """The diagnostic lines of a latent round at step `at`: the levels that left their start and Adam's step."""
+        if moved:
+            diag(log, "moved", lambda: f"qc.e2e: lkd moved at step {at}: {latent.moved():.4f}% "
+                                       f"lr={optimiser.param_groups[0]['lr']:.6g}")
+        if adam:
+            diag(log, "adam", lambda: _adam_line(optimiser, at))
     pass_batches = len(token_batches(lengths, budget, generator))
     total: int | None = None
     peak_lr = constants.KD_LR                        # the timing steps run at this; the schedule's peak follows `total`
@@ -754,6 +894,11 @@ def _round(state, ms, prepared, scaled, params, teacher, regime, clock, log, pic
                     group["lr"] = peak_lr * 0.5 * (1.0 + math.cos(math.pi * frac))
         if done % 200 == 0:
             log(f"qc.e2e: {kind} step {done}/{total}: kl {last_kl:.5f} ({clock.elapsed() - started:.0f}s)")
+        elif latent is not None and (done <= 5 or done % 25 == 0):
+            diag(log, "kl", lambda: f"qc.e2e: lkd step {done}/{total}: kl {last_kl:.5f} "
+                                    f"({clock.elapsed() - started:.0f}s)")
+        if latent is not None and done not in snapshots:
+            lkd_lines(done, done in _MOVED_STEPS, done in _ADAM_STEPS)
         if done in snapshots:
             current = price(done)
             taken.add(done)
@@ -762,6 +907,7 @@ def _round(state, ms, prepared, scaled, params, teacher, regime, clock, log, pic
                 prices.append((done, current))
                 if current < low_price:
                     low_price, low_step, low_levels = current, done, _level_snapshot(latent.modules)
+                lkd_lines(done, True, True)
             elif current < best_price:
                 best_price, best_step = current, done
                 best_params = [p.detach().clone() for p in params]
@@ -775,6 +921,7 @@ def _round(state, ms, prepared, scaled, params, teacher, regime, clock, log, pic
             taken.add(done)
             log(f"qc.e2e: {kind} snapshot at step {done}: {current:.5f}")
             prices.append((done, current))
+            lkd_lines(done, True, True)
         best_step = kept_state(prices, constants.LKD_SNAPSHOT_EDGE)
         best_price = dict(prices)[best_step]
         if best_step != done:                        # an earlier snapshot was lower by more than the edge
@@ -782,6 +929,7 @@ def _round(state, ms, prepared, scaled, params, teacher, regime, clock, log, pic
                 raise RuntimeError(f"lkd: the kept step {best_step} is not the lowest snapshot {low_step}")
             _restore_levels(latent.modules, low_levels)
         del low_levels
+        lkd_lines(best_step, True, False)            # the final reading: the kept state
     else:
         if stopped:
             if done not in taken:                        # the steps since the last snapshot are not lost

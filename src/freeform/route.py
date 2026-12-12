@@ -704,7 +704,14 @@ def run_stages(task, ms, publisher, clock, prepared, log, seq_tokens: int | None
     import traceback
     from src.core import blocktrain
     from src.freeform import latentkd
-    lkd_on, why = latentkd.armed(task, ms, prepared, st, clock, log)      # "lkd: armed" / "lkd: not armed: <why>"
+    try:
+        lkd_on, why = latentkd.armed(task, ms, prepared, st, clock, log)  # "lkd: armed" / "lkd: not armed: <why>"
+    except Exception as e:      # noqa: BLE001  the check itself failed: the path without the stage runs, as unarmed
+        lkd_on, why = False, "check failed"
+        try:
+            log(latentkd.unmarked(f"lkd: not armed: check failed: {type(e).__name__}: {e}"))
+        except Exception:       # noqa: BLE001  even the message failed: the line still says why
+            log("lkd: not armed: check failed")
     if lkd_on:
         try:                                                                 # the insurance round
             run_blockap_rounds(task, ms, publisher, clock, prepared, st, log, seq_tokens=seq_tokens,

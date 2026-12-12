@@ -22,6 +22,18 @@ if TYPE_CHECKING:
     from src.freeform.measure import Candidate
 
 GPTQ_TAGS = ("gptq", "foreign")       # the notes of the gptq stage's candidates (`_Measurer` tags)
+RUN_MARKERS = ("Traceback", "stage failed:", "block-ap failed", "e2e failed", "lkd failed", "lkd: aborted",
+               "FIXED-EXPORT-BROKEN", "FREEFORM-PUBLISH-BROKEN")      # a log line holding one of these fails the run
+
+
+def unmarked(text) -> str:
+    """`text` on one line with every run-legality marker taken out: a diagnostic line, or the line of a failed armed
+    check, never fails a run by itself."""
+    text = " ".join(str(text).split())
+    while any(m in text for m in RUN_MARKERS):
+        for m in RUN_MARKERS:
+            text = text.replace(m, "")
+    return text
 
 
 def gptq_winner(st) -> Candidate | None:
@@ -224,10 +236,15 @@ def run_latent_rounds(task, ms, publisher, clock, prepared, st, regime: str, log
         c, e_pre = source_c(anchor_c, anchor_e, p, e_target, f_hat, winner.c, under)
         log(f"lkd round {n} budget {budget:.1f}s of {left:.1f}s left ({kept:.1f}s kept); source e_pre={e_pre:.5f} "
             f"from c={anchor_c:.4g} e={anchor_e:.5f} p={p:.4f}")
+        kd.diag(log, "round settings", lambda n=n: (
+            f"lkd round {n}: start residual {constants.LKD_START_RESIDUAL}, "
+            f"first share {constants.LKD_FIRST_SHARE}, walk {constants.LKD_WALK}, "
+            f"lr bounds {constants.LKD_LR_MIN}..{constants.LKD_LR_MAX}"))
 
         def on_plan(lr: float, steps: int, n=n, c=c, e_target=e_target, f_hat=f_hat) -> None:
             log(f"lkd round {n}: c={c:.4g} e_target={e_target:.5f} f_hat={f_hat:.4f} lr={lr:.6g} steps={steps}")
 
+        kd.diag(log, "round memory", lambda n=n: f"lkd round {n} memory: {kd.memory_line()}")
         began = clock.elapsed()
         tensors = route.quantise_for_kd(st, ms, c, alloc, keep_residual=True)
         quantise_seconds = clock.elapsed() - began
@@ -255,6 +272,7 @@ def run_latent_rounds(task, ms, publisher, clock, prepared, st, regime: str, log
         post_began = clock.elapsed()
         cand = measurer(res.summary, c, alloc, quantise_seconds + res.seconds, tag="lkd")
         post_seconds = clock.elapsed() - post_began
+        kd.diag(log, "round post", lambda n=n, s=post_seconds: f"lkd round {n} post: {s:.1f}s ({kd.memory_line()})")
         out.append(cand)
         # the next anchor: this round's c and its measured source excess; p refitted over every source point
         points.append((c, res.r_before))

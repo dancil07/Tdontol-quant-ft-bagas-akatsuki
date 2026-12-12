@@ -167,6 +167,18 @@ def f_path(text: str) -> None:
     assert not any(m in text for m in MARKERS)
 
 
+def test_an_error_in_the_armed_check_leaves_the_path_without_the_stage(tmp_path, monkeypatch, capsys):
+    def broken(*a, **k):
+        raise RuntimeError("injected into the armed check: stage failed: Traceback")
+    monkeypatch.setattr(latentkd, "armed", broken)
+    text, out_dir, st = run(tmp_path, monkeypatch, capsys)
+    line, = [l for l in text.splitlines() if "lkd: not armed: " in l]
+    assert "lkd: not armed: check failed: RuntimeError: injected into the armed check" in line and st is None
+    assert "qc.freeform: block-ap round 1 at c=" in text and "stage failed" not in text
+    f_path(text)
+    valid(out_dir, tmp_path)
+
+
 def test_the_ablation_turns_the_stage_off_and_leaves_the_path_without_it(tmp_path, monkeypatch, capsys):
     text, out_dir, st = run(tmp_path, monkeypatch, capsys, ablation="latent_kd")
     assert "ablation: off latent_kd" in text and "lkd: not armed: ablation latent_kd" in text and st is None
